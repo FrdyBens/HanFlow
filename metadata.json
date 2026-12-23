@@ -1,0 +1,6 @@
+{
+  "name": "HanFlow",
+  "description": "Learn Korean from scratch with Hangul foundations, a custom 2-set keyboard, ML Kit handwriting recognition, reading & translation labs, speaking studio, and hybrid online/offline AI grading.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

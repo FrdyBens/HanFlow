@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">HanFlow</string>
+    <string name="alert_missing_key">No Gemini API key detected — using offline grader. Add a key in Settings for AI nuance grading.</string>
+    <string name="alert_offline">You\'re offline — using local grading engine. Reconnect for AI feedback.</string>
+    <string name="alert_forced_offline">Offline grading mode active.</string>
+    <string name="alert_api_error">AI service unreachable — using local grading engine.</string>
+    <string name="nav_home">Learn</string>
+    <string name="nav_speak">Speak</string>
+    <string name="nav_translate">Translate</string>
+    <string name="nav_read">Read</string>
+    <string name="nav_settings">Settings</string>
+    <string name="song_studio_title">Song Lyric Studio</string>
+    <string name="drama_lab_title">Drama Snippet Lab</string>
+    <string name="song_studio_cap_hint">Keep a focused repeat library of up to 20 local tracks.</string>
+</resources>
