@@ -83,7 +83,7 @@ fun AutoAlignSetupDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                WordSyncEngine.selectableEngines.forEach { eng ->
+                WordSyncEngine.availableSelectableEngines().forEach { eng ->
                     val selected = chosenEngine == eng
                     val subNote = when (eng) {
                         WordSyncEngine.ENERGY_LOCAL -> "Built-in • 0 MB download • Ready"
@@ -288,7 +288,7 @@ fun LineEngineCompareDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    WordSyncEngine.selectableEngines.forEach { eng ->
+                    WordSyncEngine.availableSelectableEngines().forEach { eng ->
                         OutlinedButton(
                             onClick = { onRealignWithEngine(eng) },
                             modifier = Modifier.height(48.dp).testTag("compare_run_${eng.dbTag}")

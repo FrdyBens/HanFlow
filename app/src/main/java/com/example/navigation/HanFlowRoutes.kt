@@ -1,19 +1,20 @@
 package com.example.navigation
 
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.School
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.School
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Translate
+import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.ui.graphics.vector.ImageVector
 
 object HanFlowRoutes {
+    // 4 flat top-level tabs (HanFlow 2.0 — 5-clicks-max architecture)
+    const val LIBRARY = "library"
+    const val LYRICS_LAB = "lyrics_lab"
+    const val LEARN_HUB = "learn_hub"
+    const val TOOLS_SETTINGS = "tools_settings"
+
+    // Secondary routes (all reachable in 1–2 taps from top-level tabs)
     const val HOME = "home"
     const val SPEAK = "speak"
     const val TRANSLATE = "translate"
@@ -32,6 +33,7 @@ object HanFlowRoutes {
     const val DRAMA_SNIPPETS = "drama_snippets"
     const val STORY_MODE = "story_mode"
     const val LOCAL_MODELS_MANAGER = "local_models_manager"
+    const val LAN_NODE = "lan_node"
     const val CORE_GROUNDING_LAB = "core_grounding_lab"
 
     fun lesson(lessonId: String) = "lesson/$lessonId"
@@ -43,45 +45,38 @@ object HanFlowRoutes {
 data class TopLevelDestination(
     val route: String,
     val label: String,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
+    val icon: ImageVector,
+    val contentDescription: String,
     val testTag: String
 )
 
 val topLevelDestinations = listOf(
     TopLevelDestination(
-        route = HanFlowRoutes.HOME,
+        route = HanFlowRoutes.LIBRARY,
+        label = "Library",
+        icon = Icons.Rounded.LibraryMusic,
+        contentDescription = "Open media library",
+        testTag = "nav_library"
+    ),
+    TopLevelDestination(
+        route = HanFlowRoutes.LYRICS_LAB,
+        label = "Lyrics",
+        icon = Icons.Rounded.Lyrics,
+        contentDescription = "Open synced lyrics and study lab",
+        testTag = "nav_lyrics"
+    ),
+    TopLevelDestination(
+        route = HanFlowRoutes.LEARN_HUB,
         label = "Learn",
-        selectedIcon = Icons.Filled.School,
-        unselectedIcon = Icons.Outlined.School,
-        testTag = "nav_home"
+        icon = Icons.Rounded.AutoStories,
+        contentDescription = "Open visual and Korean learning hub",
+        testTag = "nav_learn"
     ),
     TopLevelDestination(
-        route = HanFlowRoutes.SPEAK,
-        label = "Speak",
-        selectedIcon = Icons.Filled.GraphicEq,
-        unselectedIcon = Icons.Outlined.GraphicEq,
-        testTag = "nav_speak"
-    ),
-    TopLevelDestination(
-        route = HanFlowRoutes.TRANSLATE,
-        label = "Translate",
-        selectedIcon = Icons.Filled.Translate,
-        unselectedIcon = Icons.Outlined.Translate,
-        testTag = "nav_translate"
-    ),
-    TopLevelDestination(
-        route = HanFlowRoutes.READ,
-        label = "Read",
-        selectedIcon = Icons.AutoMirrored.Filled.MenuBook,
-        unselectedIcon = Icons.AutoMirrored.Outlined.MenuBook,
-        testTag = "nav_read"
-    ),
-    TopLevelDestination(
-        route = HanFlowRoutes.SETTINGS,
-        label = "Settings",
-        selectedIcon = Icons.Filled.Settings,
-        unselectedIcon = Icons.Outlined.Settings,
-        testTag = "nav_settings"
+        route = HanFlowRoutes.TOOLS_SETTINGS,
+        label = "Tools",
+        icon = Icons.Rounded.Tune,
+        contentDescription = "Open tools, duplicate scanner, models and settings",
+        testTag = "nav_tools"
     )
 )

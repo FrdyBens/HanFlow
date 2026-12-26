@@ -46,6 +46,18 @@ enum class WordSyncEngine(
     companion object {
         val selectableEngines: List<WordSyncEngine> = listOf(ENERGY_LOCAL, SHERPA_ONNX, WHISPER_CPP)
 
+        /**
+         * Engines actually selectable in alignment pickers for the current build.
+         * Excludes [WHISPER_CPP] until `libwhisper-jni.so` is bundled and loadable in this APK.
+         */
+        fun availableSelectableEngines(
+            whisperNativeLoaded: Boolean = com.example.engine.speech.NativeRuntimeAvailability.isWhisperCppAvailable()
+        ): List<WordSyncEngine> = if (whisperNativeLoaded) {
+            selectableEngines
+        } else {
+            listOf(ENERGY_LOCAL, SHERPA_ONNX)
+        }
+
         fun fromTag(tag: String?): WordSyncEngine =
             entries.firstOrNull { it.dbTag.equals(tag?.trim(), ignoreCase = true) } ?: ENERGY_LOCAL
     }

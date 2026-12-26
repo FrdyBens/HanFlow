@@ -9,6 +9,7 @@ import java.io.File
 
 data class SpeechLoadOutcome(
     val activeModelId: String,
+    val selectionAccepted: Boolean,
     val loadedNative: Boolean,
     val fallbackEngineId: String?,
     val memoryCheck: MemoryCheckResult,
@@ -26,7 +27,7 @@ data class SpeechTranscribeOutcome(
 
 /**
  * Reflective `whisper.cpp` speech engine wrapper (`-nfa` / flash attention disabled on ARM CPU).
- * Validates GGML magic header before attempting native load so corrupt `.bin` imports cannot crash JNI.
+ * Validates GGML/GGUF magic header before attempting native load so corrupt `.bin`/`.gguf` imports cannot crash JNI.
  */
 class WhisperCppSpeechEngine(
     override val id: String,
@@ -38,8 +39,10 @@ class WhisperCppSpeechEngine(
 
     override suspend fun load(modelDir: File): Result<Unit> = withContext(Dispatchers.IO) {
         val binFile = if (modelDir.isFile) modelDir else {
-            modelDir.listFiles().orEmpty().firstOrNull { it.isFile && it.name.endsWith(".bin", ignoreCase = true) }
-        } ?: return@withContext Result.failure(IllegalArgumentException("No .bin model file found in ${modelDir.name}."))
+            modelDir.listFiles().orEmpty().firstOrNull {
+                it.isFile && (it.name.endsWith(".bin", ignoreCase = true) || it.name.endsWith(".gguf", ignoreCase = true))
+            }
+        } ?: return@withContext Result.failure(IllegalArgumentException("No .bin or .gguf model file found in ${modelDir.name}."))
 
         val headerCheck = LocalModelManager.validateGgmlBinFile(binFile)
         if (!headerCheck.isValid) {
@@ -47,7 +50,9 @@ class WhisperCppSpeechEngine(
         }
         if (!isNativeRuntimePresent()) {
             return@withContext Result.failure(
-                IllegalStateException("Model header valid (${headerCheck.formatTag}), but whisper.cpp native AAR is not bundled yet. Fallback to Android On-Device STT is active.")
+                NativeRuntimeUnavailableException(
+                    "Model header valid (${headerCheck.formatTag}), but libwhisper-jni.so is not bundled in this APK. Runtime missing (fallback active: Android On-Device STT)."
+                )
             )
         }
         runCatching {
@@ -81,65 +86,61 @@ class WhisperCppSpeechEngine(
     }
 
     companion object {
-        fun isNativeRuntimePresent(): Boolean =
-            runCatching { Class.forName("com.example.nativebridge.WhisperSpeechRuntime") }.isSuccess
+        fun isNativeRuntimePresent(): Boolean = RuntimeCapabilityProbe.whisperStatus.loadedOk
     }
 }
 
+/** Marker exception indicating model files are valid, but optional native JNI AAR is not bundled. */
+class NativeRuntimeUnavailableException(message: String) : IllegalStateException(message)
+
 /**
- * Reflective `sherpa-onnx` SenseVoice / East-Asian specialist speech engine wrapper.
- * Verifies `.onnx` + companion `tokens.txt` before attempting native load.
+ * Bundled `sherpa-onnx` v2.0.4 speech engine wrapper (SenseVoice, Zipformer Transducer, or Whisper ONNX).
+ * Directly invokes `com.k2fsa.sherpa.onnx.OfflineRecognizer` from the bundled static-ORT AAR.
  */
 class SherpaSenseVoiceSpeechEngine(
     override val id: String,
     override val engineFamily: String = "sherpa_onnx"
 ) : SpeechEngine {
 
-    private var loadedDirPath: String? = null
-    override val isReady: Boolean get() = loadedDirPath != null && isNativeRuntimePresent()
+    private var nativeSession: SherpaOnnxNativeSession? = null
+    override val isReady: Boolean get() = nativeSession?.isLoaded == true
 
     override suspend fun load(modelDir: File): Result<Unit> = withContext(Dispatchers.IO) {
         val dirCheck = LocalModelManager.validateOnnxModelDir(modelDir, requiresTokensTxt = true)
         if (!dirCheck.isValid) {
             return@withContext Result.failure(IllegalArgumentException(dirCheck.message))
         }
-        if (!isNativeRuntimePresent()) {
+        if (!RuntimeCapabilityProbe.sherpaStatus.loadedOk) {
             return@withContext Result.failure(
-                IllegalStateException("ONNX + tokens.txt verified, but 16 KB-aligned sherpa-onnx native AAR is not bundled yet. Fallback to Android On-Device STT is active.")
+                NativeRuntimeUnavailableException(RuntimeCapabilityProbe.sherpaStatus.detail)
             )
         }
-        runCatching {
-            val cls = Class.forName("com.example.nativebridge.SherpaSenseVoiceRuntime")
-            cls.getMethod("load", String::class.java).invoke(null, modelDir.absolutePath)
-            loadedDirPath = modelDir.absolutePath
+        release()
+        val session = SherpaOnnxNativeSession(slotId = id, numThreads = 2)
+        val res = session.load(modelDir = modelDir, language = "ko")
+        if (res.isSuccess) {
+            nativeSession = session
+            Result.success(Unit)
+        } else {
+            session.release()
+            Result.failure(res.exceptionOrNull() ?: IllegalStateException("Failed to initialize sherpa-onnx recognizer."))
         }
     }
 
     override suspend fun transcribe(pcm16kHz: ShortArray, language: String): Result<String> =
         withContext(Dispatchers.IO) {
-            if (!isReady) {
-                return@withContext Result.failure(IllegalStateException("sherpa-onnx SenseVoice engine is not loaded."))
-            }
-            runCatching {
-                val cls = Class.forName("com.example.nativebridge.SherpaSenseVoiceRuntime")
-                val method = cls.getMethod("transcribe", ShortArray::class.java, String::class.java)
-                (method.invoke(null, pcm16kHz, language) as? String).orEmpty().trim()
-            }
+            val session = nativeSession
+                ?: return@withContext Result.failure(IllegalStateException("sherpa-onnx engine is not loaded."))
+            session.transcribeText(pcm16kHz, sampleRateHz = 16_000)
         }
 
     override fun release() {
-        if (loadedDirPath != null) {
-            runCatching {
-                val cls = Class.forName("com.example.nativebridge.SherpaSenseVoiceRuntime")
-                cls.getMethod("release").invoke(null)
-            }
-            loadedDirPath = null
-        }
+        runCatching { nativeSession?.release() }
+        nativeSession = null
     }
 
     companion object {
-        fun isNativeRuntimePresent(): Boolean =
-            runCatching { Class.forName("com.example.nativebridge.SherpaSenseVoiceRuntime") }.isSuccess
+        fun isNativeRuntimePresent(): Boolean = RuntimeCapabilityProbe.sherpaStatus.loadedOk
     }
 }
 
@@ -149,6 +150,7 @@ class SherpaSenseVoiceSpeechEngine(
  * - Checks `ActivityManager.MemoryInfo.availMem` before loading large/custom models
  * - Runs shared [VadPreFilter] (`silero_vad.onnx` or pure-Kotlin energy fallback) before inference
  * - Defaults `language` to `"ko"` while keeping it parameterized for mixed drills
+ * - Keeps the user's selected slot ID as active when files pass validation (even when optional native AAR is absent)
  */
 class SpeechEngineManager(
     private val modelManager: LocalModelManager,
@@ -166,20 +168,43 @@ class SpeechEngineManager(
     suspend fun activateModel(entry: ModelCatalogEntity): SpeechLoadOutcome {
         val memCheck = modelManager.checkMemoryForModel(entry.estimatedPeakRamMb)
 
-        if (entry.engineFamily == BUILTIN_ANDROID_ON_DEVICE || !entry.isInstalled) {
+        // Built-in Android On-Device STT is always ready
+        if (entry.id == BUILTIN_ANDROID_ON_DEVICE || entry.engineFamily == BUILTIN_ANDROID_ON_DEVICE) {
             ramGate.releaseAll()
             activeEngine = null
             activeModelId = BUILTIN_ANDROID_ON_DEVICE
             return SpeechLoadOutcome(
                 activeModelId = BUILTIN_ANDROID_ON_DEVICE,
+                selectionAccepted = true,
                 loadedNative = false,
                 fallbackEngineId = BUILTIN_ANDROID_ON_DEVICE,
                 memoryCheck = memCheck,
-                note = if (!entry.isInstalled) {
-                    "${entry.displayName} is not installed yet — using built-in Android On-Device STT."
-                } else {
-                    "Active: Android On-Device STT (API 31+, 0 MB download)."
-                }
+                note = "Active: Android On-Device STT (API 31+, 0 MB download)."
+            )
+        }
+
+        // Refuse to activate a slot that isn't installed — do NOT clobber current activeModelId!
+        if (!entry.isInstalled) {
+            return SpeechLoadOutcome(
+                activeModelId = activeModelId,
+                selectionAccepted = false,
+                loadedNative = false,
+                fallbackEngineId = null,
+                memoryCheck = memCheck,
+                note = "Cannot activate ${entry.displayName}: slot is not ready yet. Import or download its files first."
+            )
+        }
+
+        // Verify slot files exist and pass basic header/manifest validation BEFORE releasing previous session
+        val validation = modelManager.validateSlotFiles(entry)
+        if (!validation.isValid) {
+            return SpeechLoadOutcome(
+                activeModelId = activeModelId,
+                selectionAccepted = false,
+                loadedNative = false,
+                fallbackEngineId = null,
+                memoryCheck = memCheck,
+                note = "Cannot activate ${entry.displayName}: ${validation.message}"
             )
         }
 
@@ -187,19 +212,18 @@ class SpeechEngineManager(
             "whisper_cpp" -> WhisperCppSpeechEngine(entry.id)
             "sherpa_onnx" -> SherpaSenseVoiceSpeechEngine(entry.id)
             else -> {
-                activeEngine = null
-                activeModelId = BUILTIN_ANDROID_ON_DEVICE
                 return SpeechLoadOutcome(
-                    activeModelId = BUILTIN_ANDROID_ON_DEVICE,
+                    activeModelId = activeModelId,
+                    selectionAccepted = false,
                     loadedNative = false,
-                    fallbackEngineId = BUILTIN_ANDROID_ON_DEVICE,
+                    fallbackEngineId = null,
                     memoryCheck = memCheck,
-                    note = "Engine family '${entry.engineFamily}' uses built-in Android On-Device STT fallback."
+                    note = "${entry.displayName} (${entry.role}) cannot be set as the active Speech ASR engine."
                 )
             }
         }
 
-        // Release ANY currently loaded model (WordAligner or SpeechEngine) before loading the next one
+        // Release ANY currently loaded model (WordAligner or previous SpeechEngine) before loading the next one
         ramGate.acquire(entry.id, "speech_asr") { engine.release() }
         val modelDir = if (entry.localPath.isNotBlank()) File(entry.localPath) else modelManager.modelDirFor(entry.id)
         val loadRes = engine.load(modelDir)
@@ -209,23 +233,39 @@ class SpeechEngineManager(
             activeModelId = entry.id
             SpeechLoadOutcome(
                 activeModelId = entry.id,
+                selectionAccepted = true,
                 loadedNative = true,
                 fallbackEngineId = null,
                 memoryCheck = memCheck,
-                note = memCheck.warningMessage ?: "Loaded ${entry.displayName} into RAM."
+                note = memCheck.warningMessage ?: "Active: ${entry.displayName} loaded into RAM."
             )
         } else {
-            ramGate.releaseIfActive(entry.id)
-            activeEngine = null
-            activeModelId = BUILTIN_ANDROID_ON_DEVICE
-            SpeechLoadOutcome(
-                activeModelId = BUILTIN_ANDROID_ON_DEVICE,
-                loadedNative = false,
-                fallbackEngineId = BUILTIN_ANDROID_ON_DEVICE,
-                memoryCheck = memCheck,
-                note = loadRes.exceptionOrNull()?.message
-                    ?: "Falling back to Android On-Device STT."
-            )
+            val err = loadRes.exceptionOrNull()
+            if (err is NativeRuntimeUnavailableException) {
+                // Files passed validation! Persist the user's chosen slot cleanly while using Android STT bridge.
+                ramGate.releaseIfActive(entry.id)
+                activeEngine = null
+                activeModelId = entry.id
+                SpeechLoadOutcome(
+                    activeModelId = entry.id,
+                    selectionAccepted = true,
+                    loadedNative = false,
+                    fallbackEngineId = BUILTIN_ANDROID_ON_DEVICE,
+                    memoryCheck = memCheck,
+                    note = "${entry.displayName} • Runtime missing (fallback active: Android On-Device STT)." +
+                        (memCheck.warningMessage?.let { " $it" } ?: "")
+                )
+            } else {
+                ramGate.releaseIfActive(entry.id)
+                SpeechLoadOutcome(
+                    activeModelId = activeModelId,
+                    selectionAccepted = false,
+                    loadedNative = false,
+                    fallbackEngineId = null,
+                    memoryCheck = memCheck,
+                    note = "Activation failed for ${entry.displayName}: ${err?.message ?: "Unknown load error."}"
+                )
+            }
         }
     }
 

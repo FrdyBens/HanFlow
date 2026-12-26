@@ -123,6 +123,7 @@ fun SettingsScreen(
     onSetWordSyncEngine: (String) -> Unit = {},
     onSetReleaseModelsAfterSync: (Boolean) -> Unit = {},
     onOpenLocalModelsManager: () -> Unit = {},
+    onOpenLanNode: () -> Unit = {},
     onClearCache: () -> Unit,
     onDownloadInkModel: () -> Unit,
     onDownloadTranslateModel: () -> Unit,
@@ -417,84 +418,30 @@ fun SettingsScreen(
             }
         }
 
-        // 3-Tier Local Word-Sync Lab Card (100% offline, < 8 GB RAM safe)
+        // Clean Execution Split (eliminates duplicate Local Models & whisper.cpp clutter)
         item {
             HanjiCard(modifier = Modifier.fillMaxWidth()) {
-                Text("3-Tier Local Word-Sync Lab", style = MaterialTheme.typography.titleMedium)
+                Text("ON-DEVICE vs SERVER EXECUTION", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Choose the default 100% offline alignment engine for Song Studio. All engines process short per-line chunks to stay safe on phones under 8 GB RAM.",
+                    "On-Device Only: Tier 1 aligner, bundled sherpa-onnx, dictionary, grammar breakdown, manual Tap-to-Sync & Hangul keyboard.\n\nServer / CachyOS Node Only: whisper.cpp models (tiny–large-v3-turbo), remote /v1/transcribe dictation, push/pull & CPU controls.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(8.dp))
-
-                WordSyncEngine.selectableEngines.forEach { eng ->
-                    val selected = settings.wordSyncEngine == eng.dbTag
-                    Surface(
-                        onClick = { onSetWordSyncEngine(eng.dbTag) },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-                        border = BorderStroke(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 3.dp)
-                            .testTag("word_sync_engine_${eng.dbTag}")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = selected,
-                                onClick = { onSetWordSyncEngine(eng.dbTag) }
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(eng.tierLabel, style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    eng.modelSummary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Release AI models from RAM immediately after sync", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Frees sherpa-onnx / whisper.cpp contexts right after alignment completes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = settings.releaseModelsAfterSync,
-                        onCheckedChange = onSetReleaseModelsAfterSync,
-                        modifier = Modifier.testTag("release_models_after_sync_switch")
-                    )
-                }
-
                 Spacer(Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onOpenLocalModelsManager,
-                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_local_models_manager_button")
-                ) {
-                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Open Local Models Manager (SAF / Download)")
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenLocalModelsManager,
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("open_local_models_manager_button")
+                    ) {
+                        Text("On-Device")
+                    }
+                    Button(
+                        onClick = onOpenLanNode,
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("settings_open_lan_node_button")
+                    ) {
+                        Text("CachyOS Node")
+                    }
                 }
             }
         }

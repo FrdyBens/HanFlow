@@ -32,24 +32,11 @@ interface WhisperCppRuntimeBridge {
 class ReflectiveWhisperCppBridge : WhisperCppRuntimeBridge {
     private var loadedModelPath: String? = null
 
-    override val isNativeLibraryAvailable: Boolean by lazy {
-        runCatching {
-            Class.forName("com.whispercpp.whisper.WhisperContext")
-            true
-        }.getOrElse {
-            runCatching {
-                Class.forName("com.arthenica.ffmpegkit.WhisperKit")
-                true
-            }.getOrDefault(false)
-        }
-    }
+    override val isNativeLibraryAvailable: Boolean
+        get() = com.example.engine.speech.RuntimeCapabilityProbe.whisperStatus.loadedOk
 
     override val runtimeVersionNote: String
-        get() = if (isNativeLibraryAvailable) {
-            "whisper.cpp native runtime detected (ARM CPU -nfa enabled)"
-        } else {
-            "Optional whisper.cpp JNI library (libwhisper-jni.so) not bundled in base APK."
-        }
+        get() = com.example.engine.speech.RuntimeCapabilityProbe.whisperStatus.detail
 
     override fun loadContext(modelPath: String, config: WhisperCppConfig) {
         require(!config.flashAttention) { "Flash attention must stay disabled (-nfa) on ARM CPU builds." }

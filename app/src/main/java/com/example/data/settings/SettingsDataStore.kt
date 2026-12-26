@@ -47,7 +47,18 @@ data class UserSettings(
     val autoReplayStopOnNext: Boolean = true,
     val wordSyncEngine: String = DEFAULT_WORD_SYNC_ENGINE, // ENERGY_LOCAL, SHERPA_ONNX, WHISPER_CPP
     val releaseModelsAfterSync: Boolean = true,
-    val audioOnlyDramaMode: Boolean = false
+    val audioOnlyDramaMode: Boolean = false,
+    val themeMode: String = DEFAULT_THEME_MODE, // "dark", "light", "system"
+    val startupSoundEnabled: Boolean = true,
+    val safFoldersRaw: String = "", // newline-separated SAF tree URIs
+    val activeModelSlotId: String = DEFAULT_ACTIVE_MODEL_SLOT_ID,
+    val keepBundleArchive: Boolean = false,
+    val lanNodeHost: String = "",
+    val lanNodePort: Int = 47821,
+    val lanNodeName: String = "",
+    val lanNodeDeviceId: String = "",
+    val lanNodeDeviceKeyHex: String = "",
+    val lanNodeCertSha256: String = ""
 ) {
     val hasApiKey: Boolean get() = apiKey.isNotBlank()
     val maskedApiKey: String
@@ -56,10 +67,14 @@ data class UserSettings(
             apiKey.length <= 8 -> "•".repeat(apiKey.length)
             else -> apiKey.take(4) + "•".repeat((apiKey.length - 8).coerceAtLeast(4)) + apiKey.takeLast(4)
         }
+    val safFolderUris: List<String>
+        get() = safFoldersRaw.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
         const val DEFAULT_WORD_SYNC_ENGINE = "ENERGY_LOCAL"
+        const val DEFAULT_THEME_MODE = "dark"
+        const val DEFAULT_ACTIVE_MODEL_SLOT_ID = "android_on_device"
     }
 }
 
@@ -85,6 +100,17 @@ class SettingsRepository(
         val WORD_SYNC_ENGINE = stringPreferencesKey("word_sync_engine")
         val RELEASE_MODELS_AFTER_SYNC = booleanPreferencesKey("release_models_after_sync")
         val AUDIO_ONLY_DRAMA_MODE = booleanPreferencesKey("audio_only_drama_mode")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val STARTUP_SOUND_ENABLED = booleanPreferencesKey("startup_sound_enabled")
+        val SAF_FOLDERS_RAW = stringPreferencesKey("saf_folders_raw")
+        val ACTIVE_MODEL_SLOT_ID = stringPreferencesKey("active_model_slot_id")
+        val KEEP_BUNDLE_ARCHIVE = booleanPreferencesKey("keep_bundle_archive")
+        val LAN_NODE_HOST = stringPreferencesKey("lan_node_host")
+        val LAN_NODE_PORT = intPreferencesKey("lan_node_port")
+        val LAN_NODE_NAME = stringPreferencesKey("lan_node_name")
+        val LAN_NODE_DEVICE_ID = stringPreferencesKey("lan_node_device_id")
+        val LAN_NODE_DEVICE_KEY_ENC = stringPreferencesKey("lan_node_device_key_enc")
+        val LAN_NODE_CERT_SHA256 = stringPreferencesKey("lan_node_cert_sha256")
     }
 
     val settingsFlow: Flow<UserSettings> = context.hanFlowDataStore.data.map { prefs ->
@@ -113,7 +139,20 @@ class SettingsRepository(
                 it in setOf("ENERGY_LOCAL", "SHERPA_ONNX", "WHISPER_CPP")
             } ?: UserSettings.DEFAULT_WORD_SYNC_ENGINE,
             releaseModelsAfterSync = prefs[Keys.RELEASE_MODELS_AFTER_SYNC] ?: true,
-            audioOnlyDramaMode = prefs[Keys.AUDIO_ONLY_DRAMA_MODE] ?: false
+            audioOnlyDramaMode = prefs[Keys.AUDIO_ONLY_DRAMA_MODE] ?: false,
+            themeMode = prefs[Keys.THEME_MODE]?.takeIf { it in setOf("dark", "light", "system") }
+                ?: UserSettings.DEFAULT_THEME_MODE,
+            startupSoundEnabled = prefs[Keys.STARTUP_SOUND_ENABLED] ?: true,
+            safFoldersRaw = prefs[Keys.SAF_FOLDERS_RAW].orEmpty(),
+            activeModelSlotId = prefs[Keys.ACTIVE_MODEL_SLOT_ID]?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: UserSettings.DEFAULT_ACTIVE_MODEL_SLOT_ID,
+            keepBundleArchive = prefs[Keys.KEEP_BUNDLE_ARCHIVE] ?: false,
+            lanNodeHost = prefs[Keys.LAN_NODE_HOST].orEmpty(),
+            lanNodePort = prefs[Keys.LAN_NODE_PORT] ?: 47821,
+            lanNodeName = prefs[Keys.LAN_NODE_NAME].orEmpty(),
+            lanNodeDeviceId = prefs[Keys.LAN_NODE_DEVICE_ID].orEmpty(),
+            lanNodeDeviceKeyHex = keyCipher.decrypt(prefs[Keys.LAN_NODE_DEVICE_KEY_ENC].orEmpty()).trim(),
+            lanNodeCertSha256 = prefs[Keys.LAN_NODE_CERT_SHA256].orEmpty()
         )
     }
 
@@ -240,6 +279,82 @@ class SettingsRepository(
     suspend fun setAudioOnlyDramaMode(enabled: Boolean) {
         context.hanFlowDataStore.edit { prefs ->
             prefs[Keys.AUDIO_ONLY_DRAMA_MODE] = enabled
+        }
+    }
+
+    suspend fun setThemeMode(mode: String) {
+        val allowed = if (mode in setOf("dark", "light", "system")) mode else UserSettings.DEFAULT_THEME_MODE
+        context.hanFlowDataStore.edit { prefs ->
+            prefs[Keys.THEME_MODE] = allowed
+        }
+    }
+
+    suspend fun setStartupSoundEnabled(enabled: Boolean) {
+        context.hanFlowDataStore.edit { prefs ->
+            prefs[Keys.STARTUP_SOUND_ENABLED] = enabled
+        }
+    }
+
+    suspend fun addSafFolderUri(uriString: String) {
+        val cleaned = uriString.trim()
+        if (cleaned.isEmpty()) return
+        context.hanFlowDataStore.edit { prefs ->
+            val current = prefs[Keys.SAF_FOLDERS_RAW].orEmpty()
+                .lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
+            current.add(cleaned)
+            prefs[Keys.SAF_FOLDERS_RAW] = current.joinToString("\n")
+        }
+    }
+
+    suspend fun removeSafFolderUri(uriString: String) {
+        val cleaned = uriString.trim()
+        context.hanFlowDataStore.edit { prefs ->
+            val updated = prefs[Keys.SAF_FOLDERS_RAW].orEmpty()
+                .lines().map { it.trim() }.filter { it.isNotEmpty() && it != cleaned }
+            prefs[Keys.SAF_FOLDERS_RAW] = updated.joinToString("\n")
+        }
+    }
+
+    suspend fun setActiveModelSlotId(slotId: String) {
+        val cleaned = slotId.trim().ifBlank { UserSettings.DEFAULT_ACTIVE_MODEL_SLOT_ID }
+        context.hanFlowDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_MODEL_SLOT_ID] = cleaned
+        }
+    }
+
+    suspend fun setKeepBundleArchive(enabled: Boolean) {
+        context.hanFlowDataStore.edit { prefs ->
+            prefs[Keys.KEEP_BUNDLE_ARCHIVE] = enabled
+        }
+    }
+
+    suspend fun savePairedLanNode(
+        host: String,
+        port: Int,
+        nodeName: String,
+        deviceId: String,
+        deviceKeyHex: String,
+        certSha256: String
+    ) {
+        val encryptedKey = keyCipher.encrypt(deviceKeyHex.trim())
+        context.hanFlowDataStore.edit { prefs ->
+            prefs[Keys.LAN_NODE_HOST] = host.trim()
+            prefs[Keys.LAN_NODE_PORT] = port
+            prefs[Keys.LAN_NODE_NAME] = nodeName.trim()
+            prefs[Keys.LAN_NODE_DEVICE_ID] = deviceId.trim()
+            prefs[Keys.LAN_NODE_DEVICE_KEY_ENC] = encryptedKey
+            prefs[Keys.LAN_NODE_CERT_SHA256] = certSha256.trim().lowercase()
+        }
+    }
+
+    suspend fun clearPairedLanNode() {
+        context.hanFlowDataStore.edit { prefs ->
+            prefs.remove(Keys.LAN_NODE_HOST)
+            prefs.remove(Keys.LAN_NODE_PORT)
+            prefs.remove(Keys.LAN_NODE_NAME)
+            prefs.remove(Keys.LAN_NODE_DEVICE_ID)
+            prefs.remove(Keys.LAN_NODE_DEVICE_KEY_ENC)
+            prefs.remove(Keys.LAN_NODE_CERT_SHA256)
         }
     }
 

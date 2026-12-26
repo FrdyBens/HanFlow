@@ -70,6 +70,13 @@ fun SpeakYourMindScreen(
     onResetSpeech: () -> Unit,
     onSpeakKorean: (String, Float) -> Unit,
     onScorePronunciation: (String, String) -> Unit,
+    onSwitchToSherpaOffline: () -> Unit = {},
+    onOpenModelsManager: () -> Unit = {},
+    serverDictationActive: Boolean = false,
+    serverNodeName: String = "",
+    serverActiveModel: String = "",
+    isServerTranscribing: Boolean = false,
+    serverFallbackNotice: String? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -190,17 +197,130 @@ fun SpeakYourMindScreen(
                     )
                 }
 
+                if (serverDictationActive) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.testTag("speak_server_active_badge")
+                    ) {
+                        Text(
+                            text = "CachyOS Mic Active • ${serverNodeName.ifBlank { "LAN Node" }} (${serverActiveModel.ifBlank { "whisper" }})",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                } else if (!serverFallbackNotice.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.testTag("speak_server_fallback_chip")
+                    ) {
+                        Text(
+                            text = serverFallbackNotice,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                if (isServerTranscribing) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.testTag("speak_server_transcribing_indicator")
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Transcribing on CachyOS...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
                 if (speechState is SpeechCaptureState.Error) {
+                    Spacer(Modifier.height(8.dp))
+                    if (speechState.isOfflinePackMissing && !serverDictationActive) {
+                        androidx.compose.material3.Surface(
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth().testTag("offline_speech_recovery_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Offline Speech Pack Needed",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = speechState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { com.example.engine.KoreanAudioEngine.openVoiceLanguageSettings(context) },
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("open_voice_settings_button")
+                                    ) {
+                                        Text("Voice Settings", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onSwitchToSherpaOffline()
+                                        },
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("switch_sherpa_offline_button")
+                                    ) {
+                                        Text("Use sherpa-onnx", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            useHangulKeyboard = true
+                                            onResetSpeech()
+                                        },
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("fallback_keyboard_button")
+                                    ) {
+                                        Text("Use Keyboard", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenModelsManager,
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("open_models_from_speak_button")
+                                    ) {
+                                        Text("Model Packs", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = speechState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else if (isListening && !isServerTranscribing) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = speechState.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                } else if (isListening) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = if (speechState is SpeechCaptureState.Partial) "Hearing: ${speechState.text}" else "Listening...",
+                        text = when {
+                            speechState is SpeechCaptureState.Partial && speechState.text.isNotBlank() -> speechState.text
+                            serverDictationActive -> "Recording for CachyOS... tap Stop when done"
+                            else -> "Listening offline..."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )

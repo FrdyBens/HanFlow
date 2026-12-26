@@ -89,9 +89,9 @@ fun CoreGroundingLabScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "PHASE B • LOCAL IMMERSION",
+                    "LOCAL IMMERSION",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary
+                    color = MaterialTheme.colorScheme.primary
                 )
                 Text("Core Grounding Lab", style = MaterialTheme.typography.titleLarge)
             }

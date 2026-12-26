@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -18,12 +19,16 @@ sealed class SpeechCaptureState {
     object Listening : SpeechCaptureState()
     data class Partial(val text: String) : SpeechCaptureState()
     data class Result(val text: String) : SpeechCaptureState()
-    data class Error(val message: String) : SpeechCaptureState()
+    data class Error(
+        val message: String,
+        val errorCode: Int = 0,
+        val isOfflinePackMissing: Boolean = false
+    ) : SpeechCaptureState()
 }
 
 /**
- * Wraps Android TextToSpeech (Korean locale with 1.0x / 0.7x playback) and SpeechRecognizer
- * for EN/KO dictation and pronunciation read-back.
+ * Wraps Android TextToSpeech (Korean locale with 1.0x / 0.7x playback) and API 31+ on-device
+ * SpeechRecognizer for strictly offline EN/KO dictation and pronunciation read-back.
  */
 class KoreanAudioEngine(private val context: Context) {
 
@@ -100,13 +105,17 @@ class KoreanAudioEngine(private val context: Context) {
     fun startListening(languageTag: String = "ko-KR") {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             _speechState.value = SpeechCaptureState.Error(
-                "On-device STT requires Android 12+ (API 31). Download or import a local whisper.cpp / sherpa-onnx model in Settings → Local Models."
+                message = "System offline STT needs Android 12+. Switch to bundled sherpa-onnx offline speech or type using the Hangul keyboard.",
+                errorCode = SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                isOfflinePackMissing = true
             )
             return
         }
         if (!isSpeechRecognitionAvailable()) {
             _speechState.value = SpeechCaptureState.Error(
-                "Offline on-device speech pack not installed. Raw audio will NOT be sent to the cloud — install the system offline pack or use a local model."
+                message = mapSpeechError(SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, languageTag).first,
+                errorCode = SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                isOfflinePackMissing = true
             )
             return
         }
@@ -122,22 +131,19 @@ class KoreanAudioEngine(private val context: Context) {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
-                        val msg = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Offline voice pack required (network STT is disabled for privacy)."
-                            SpeechRecognizer.ERROR_NO_MATCH -> "No speech matched — try speaking a little closer."
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening timed out — tap the mic again."
-                            else -> "On-device speech error ($error)."
-                        }
-                        _speechState.value = SpeechCaptureState.Error(msg)
+                        val (msg, missingPack) = mapSpeechError(error, languageTag)
+                        _speechState.value = SpeechCaptureState.Error(
+                            message = msg,
+                            errorCode = error,
+                            isOfflinePackMissing = missingPack
+                        )
                     }
                     override fun onResults(results: Bundle?) {
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                         _speechState.value = if (text.isNotBlank()) {
                             SpeechCaptureState.Result(text)
                         } else {
-                            SpeechCaptureState.Error("Didn't catch that — try again.")
+                            SpeechCaptureState.Error("Didn't catch that — try speaking a little closer.")
                         }
                     }
                     override fun onPartialResults(partialResults: Bundle?) {
@@ -157,8 +163,27 @@ class KoreanAudioEngine(private val context: Context) {
             _speechState.value = SpeechCaptureState.Listening
             speechRecognizer?.startListening(intent)
         } catch (_: Exception) {
-            _speechState.value = SpeechCaptureState.Error("Unable to start on-device microphone capture.")
+            _speechState.value = SpeechCaptureState.Error(
+                message = "Could not start system offline mic. Switch to bundled sherpa-onnx or type below.",
+                isOfflinePackMissing = true
+            )
         }
+    }
+
+    fun emitExternalPartial(text: String) {
+        _speechState.value = if (text.isNotBlank()) SpeechCaptureState.Partial(text) else SpeechCaptureState.Listening
+    }
+
+    fun emitExternalResult(text: String) {
+        _speechState.value = if (text.isNotBlank()) {
+            SpeechCaptureState.Result(text)
+        } else {
+            SpeechCaptureState.Error("No speech detected — try speaking a bit closer.")
+        }
+    }
+
+    fun emitExternalError(message: String, missingPack: Boolean = false) {
+        _speechState.value = SpeechCaptureState.Error(message = message, isOfflinePackMissing = missingPack)
     }
 
     fun stopListening() {
@@ -183,5 +208,54 @@ class KoreanAudioEngine(private val context: Context) {
             tts?.shutdown()
         }
         tts = null
+    }
+
+    companion object {
+        /**
+         * Translates Android SpeechRecognizer numeric error codes (including code 12 & 13)
+         * into friendly, actionable offline messages — never surfacing raw `"error (13)"`.
+         */
+        fun mapSpeechError(errorCode: Int, languageTag: String = "ko-KR"): Pair<String, Boolean> {
+            val langLabel = if (languageTag.startsWith("ko", ignoreCase = true)) "Korean" else "English"
+            return when (errorCode) {
+                SpeechRecognizer.ERROR_AUDIO ->
+                    "Microphone audio couldn't be captured. Check other apps using the mic and try again." to false
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    "Microphone permission is required for offline dictation." to false
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                    "$langLabel offline voice pack is needed (cloud speech is disabled for privacy)." to true
+                SpeechRecognizer.ERROR_NO_MATCH ->
+                    "No speech matched — try speaking a little closer or switch to the Hangul keyboard." to false
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                    "Listening timed out before speech was detected — tap Dictate to try again." to false
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                    "The offline recognizer is busy — wait a moment and tap Dictate again." to false
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> // 12
+                    "$langLabel isn't supported by this device's built-in recognizer. Switch to bundled sherpa-onnx offline speech or type below." to true
+                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> // 13
+                    "$langLabel offline speech pack isn't downloaded on this device. Install it in Android Voice Settings, switch to bundled sherpa-onnx, or type below." to true
+                14 -> // ERROR_CANNOT_CHECK_SUPPORT
+                    "Couldn't verify $langLabel offline pack status on this device. Try bundled sherpa-onnx offline speech or type below." to true
+                15 -> // ERROR_CANNOT_LISTEN_TO_DOWNLOAD_EVENTS
+                    "Offline language pack is still unavailable. Open Voice Settings, switch to sherpa-onnx, or use the keyboard." to true
+                else ->
+                    "$langLabel offline dictation couldn't start right now. Open Voice Settings, switch to bundled sherpa-onnx, or type below." to true
+            }
+        }
+
+        /** Opens Android's Voice / Speech / Language settings cleanly with safe multi-intent fallback. */
+        fun openVoiceLanguageSettings(context: Context) {
+            val intents = listOf(
+                Intent("android.speech.action.RECOGNIZE_SPEECH_SETTINGS"),
+                Intent("com.android.settings.TTS_SETTINGS"),
+                Intent(Settings.ACTION_LOCALE_SETTINGS),
+                Intent(Settings.ACTION_SETTINGS)
+            )
+            for (intent in intents) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val opened = runCatching { context.startActivity(intent) }.isSuccess
+                if (opened) return
+            }
+        }
     }
 }

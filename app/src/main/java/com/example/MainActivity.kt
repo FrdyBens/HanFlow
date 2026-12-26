@@ -56,6 +56,7 @@ import com.example.ui.screens.HandwritingLabScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ImmersionHubScreen
 import com.example.ui.screens.KeyboardLabScreen
+import com.example.ui.screens.LanNodeScreen
 import com.example.ui.screens.LessonScreen
 import com.example.ui.screens.LocalModelsManagerScreen
 import com.example.ui.screens.QuizScreen
@@ -66,16 +67,43 @@ import com.example.ui.screens.SongStudioScreen
 import com.example.ui.screens.SpeakYourMindScreen
 import com.example.ui.screens.StoryModeScreen
 import com.example.ui.screens.TranslatorScreen
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import com.example.media.SongMediaControllerHelper
+import com.example.ui.components.NowPlayingModalSheet
+import com.example.ui.components.PersistentMiniPlayerBar
+import com.example.ui.components.StartupSplashOverlay
+import com.example.ui.screens.LearnHubScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.LyricsLabScreen
+import com.example.ui.screens.ToolsAndSettingsScreen
 import com.example.ui.theme.HanFlowTheme
 import com.example.ui.viewmodel.HanFlowViewModel
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            HanFlowTheme {
-                HanFlowApp()
+            val vm: HanFlowViewModel = viewModel()
+            val dash by vm.dashboardState.collectAsStateWithLifecycle()
+            val useDark = when (dash.settings.themeMode) {
+                "light" -> false
+                "system" -> isSystemInDarkTheme()
+                else -> true // Dark-mode-first default (HanFlow 2.0)
+            }
+            HanFlowTheme(darkTheme = useDark) {
+                HanFlowApp(viewModel = vm)
             }
         }
     }
@@ -132,14 +160,128 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
     val localModelStatuses by viewModel.localModelStatuses.collectAsStateWithLifecycle()
     val modelDownloadState by viewModel.modelDownloadState.collectAsStateWithLifecycle()
     val modelStatusMessage by viewModel.modelStatusMessage.collectAsStateWithLifecycle()
+    val pendingDuplicateImport by viewModel.pendingDuplicateImport.collectAsStateWithLifecycle()
     val coreWords by viewModel.coreWordsFlow.collectAsStateWithLifecycle()
     val coverageStats by viewModel.coverageStatsFlow.collectAsStateWithLifecycle()
     val dramaClips by viewModel.dramaClipsFlow.collectAsStateWithLifecycle()
     val directorSnapshot by viewModel.directorSnapshotFlow.collectAsStateWithLifecycle()
     val dramaImportStatus by viewModel.dramaImportStatusFlow.collectAsStateWithLifecycle()
     val modelCatalogEntries by viewModel.modelCatalogFlow.collectAsStateWithLifecycle()
+    val activeModelSlotId by viewModel.activeModelSlotIdFlow.collectAsStateWithLifecycle()
+    val switchingModelSlotId by viewModel.switchingModelSlotIdFlow.collectAsStateWithLifecycle()
+    val modelErrorMessage by viewModel.modelErrorMessageFlow.collectAsStateWithLifecycle()
     val onDeviceSttAvailable by viewModel.onDeviceSttAvailable.collectAsStateWithLifecycle()
     val speechRamWarning by viewModel.speechRamWarningFlow.collectAsStateWithLifecycle()
+    val failureProfiles by viewModel.failureProfilesFlow.collectAsStateWithLifecycle()
+    val coachInsight by viewModel.coachInsightFlow.collectAsStateWithLifecycle()
+    val dedupeScanning by viewModel.dedupeScanningFlow.collectAsStateWithLifecycle()
+    val dedupeResult by viewModel.dedupeResultFlow.collectAsStateWithLifecycle()
+    val benchmarkResults by viewModel.benchmarkResultsFlow.collectAsStateWithLifecycle()
+    val benchmarkingModelId by viewModel.benchmarkingModelIdFlow.collectAsStateWithLifecycle()
+    val fetchingLyrics by viewModel.fetchingLyricsFlow.collectAsStateWithLifecycle()
+    val lyricsStatusMessage by viewModel.lyricsStatusMessageFlow.collectAsStateWithLifecycle()
+    val pairedLanNode by viewModel.pairedLanNodeFlow.collectAsStateWithLifecycle()
+    val discoveredLanNodes by viewModel.discoveredLanNodesFlow.collectAsStateWithLifecycle()
+    val lanScanning by viewModel.lanScanningFlow.collectAsStateWithLifecycle()
+    val lanDiscoveryError by viewModel.lanDiscoveryErrorFlow.collectAsStateWithLifecycle()
+    val lanNodeStatus by viewModel.lanNodeStatusFlow.collectAsStateWithLifecycle()
+    val lanRemoteModels by viewModel.lanRemoteModelsFlow.collectAsStateWithLifecycle()
+    val lanBusy by viewModel.lanBusyFlow.collectAsStateWithLifecycle()
+    val lanTransferProgress by viewModel.lanTransferProgressFlow.collectAsStateWithLifecycle()
+    val lanStatusMessage by viewModel.lanStatusMessageFlow.collectAsStateWithLifecycle()
+    val lanErrorMessage by viewModel.lanErrorMessageFlow.collectAsStateWithLifecycle()
+    val lanTranscribing by viewModel.lanTranscribingFlow.collectAsStateWithLifecycle()
+    val lanDictationActive by viewModel.lanDictationActiveFlow.collectAsStateWithLifecycle()
+    val speechFallbackNotice by viewModel.speechFallbackNoticeFlow.collectAsStateWithLifecycle()
+
+    val appContext = LocalContext.current
+    var showSplash by remember { mutableStateOf(true) }
+    var mediaController by remember { mutableStateOf<MediaController?>(null) }
+    var activeTrackId by remember { mutableStateOf<String?>(null) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var audioOnlyVideo by remember { mutableStateOf(false) }
+    var abLoopEnabled by remember { mutableStateOf(false) }
+    var showNowPlayingSheet by remember { mutableStateOf(false) }
+    var lyricsStudyMode by remember { mutableStateOf(false) }
+
+    val activeTrack = remember(songs, activeTrackId) {
+        songs.firstOrNull { it.id == activeTrackId } ?: songs.firstOrNull()
+    }
+
+    // Play signature pentatonic startup chime once on cold launch (honors mute toggle)
+    LaunchedEffect(Unit) {
+        viewModel.playStartupChime(forcePreview = false)
+    }
+
+    // Connect shared MediaSessionService controller cleanly
+    DisposableEffect(appContext) {
+        var released = false
+        var localCtrl: MediaController? = null
+        val future = androidx.media3.session.MediaController.Builder(
+            appContext,
+            androidx.media3.session.SessionToken(
+                appContext,
+                android.content.ComponentName(appContext, com.example.media.HanFlowMediaService::class.java)
+            )
+        ).buildAsync()
+        future.addListener({
+            runCatching {
+                val ctrl = future.get()
+                if (released) {
+                    ctrl.release()
+                } else {
+                    localCtrl = ctrl
+                    mediaController = ctrl
+                    isPlaying = ctrl.isPlaying
+                }
+            }
+        }, androidx.core.content.ContextCompat.getMainExecutor(appContext))
+        onDispose {
+            released = true
+            localCtrl?.release()
+            androidx.media3.session.MediaController.releaseFuture(future)
+        }
+    }
+
+    // Lightweight position ticker only while playing
+    LaunchedEffect(mediaController, isPlaying) {
+        while (true) {
+            val ctrl = mediaController
+            if (ctrl != null) {
+                isPlaying = ctrl.isPlaying
+                positionMs = ctrl.currentPosition.coerceAtLeast(0L)
+                val dur = ctrl.duration
+                if (dur > 0L) durationMs = dur
+            }
+            delay(if (isPlaying) 250L else 700L)
+        }
+    }
+
+    fun playTrackInService(track: com.example.data.db.SongTrackEntity) {
+        activeTrackId = track.id
+        val ctrl = mediaController
+        if (ctrl != null) {
+            val (items, idx) = SongMediaControllerHelper.buildQueue(songs, track.id)
+            if (items.isNotEmpty()) {
+                ctrl.setMediaItems(items, idx, 0L)
+                ctrl.prepare()
+                ctrl.play()
+                isPlaying = true
+                durationMs = track.durationMs
+            }
+        }
+    }
+
+    fun navigateTopTab(route: String) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
 
     val latestSettings by rememberUpdatedState(dashboardState.settings)
     val replayScope = rememberCoroutineScope()
@@ -166,32 +308,42 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
             contentWindowInsets = if (useRail) WindowInsets.safeDrawing else WindowInsets.navigationBars,
             bottomBar = {
                 if (isTopLevel && !useRail) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 3.dp
-                    ) {
-                        topLevelDestinations.forEach { dest ->
-                            val selected = currentRoute == dest.route
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = {
-                                    navController.navigate(dest.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
-                                            saveState = true
-                                        }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (activeTrack != null) {
+                            PersistentMiniPlayerBar(
+                                track = activeTrack,
+                                isPlaying = isPlaying,
+                                positionMs = positionMs,
+                                durationMs = durationMs.takeIf { it > 0L } ?: activeTrack.durationMs,
+                                onExpand = { showNowPlayingSheet = true },
+                                onTogglePlayPause = {
+                                    mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
                                 },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = dest.label
-                                    )
-                                },
-                                label = { Text(dest.label, style = MaterialTheme.typography.labelMedium) },
-                                modifier = Modifier.testTag(dest.testTag)
+                                onOpenLyrics = {
+                                    activeTrackId = activeTrack.id
+                                    navigateTopTab(HanFlowRoutes.LYRICS_LAB)
+                                }
                             )
+                        }
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp
+                        ) {
+                            topLevelDestinations.forEach { dest ->
+                                val selected = currentRoute == dest.route
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { navigateTopTab(dest.route) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = dest.icon,
+                                            contentDescription = dest.contentDescription
+                                        )
+                                    },
+                                    label = { Text(dest.label, style = MaterialTheme.typography.labelMedium) },
+                                    modifier = Modifier.testTag(dest.testTag)
+                                )
+                            }
                         }
                     }
                 }
@@ -209,19 +361,11 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
                             val selected = currentRoute == dest.route
                             NavigationRailItem(
                                 selected = selected,
-                                onClick = {
-                                    navController.navigate(dest.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
-                                            saveState = true
-                                        }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
+                                onClick = { navigateTopTab(dest.route) },
                                 icon = {
                                     Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = dest.label
+                                        imageVector = dest.icon,
+                                        contentDescription = dest.contentDescription
                                     )
                                 },
                                 label = { Text(dest.label) },
@@ -250,9 +394,111 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
 
                         NavHost(
                             navController = navController,
-                            startDestination = HanFlowRoutes.HOME,
+                            startDestination = HanFlowRoutes.LIBRARY,
                             modifier = Modifier.weight(1f)
                         ) {
+                            composable(HanFlowRoutes.LIBRARY) {
+                                LibraryScreen(
+                                    tracks = songs,
+                                    activeTrackId = activeTrackId,
+                                    isPlaying = isPlaying,
+                                    savedFolderUris = dashboardState.settings.safFolderUris,
+                                    onImportMediaUri = { title, artist, uri ->
+                                        viewModel.importLocalSong(title, artist, uri.toString())
+                                    },
+                                    onAddSafFolder = viewModel::addSafMediaFolder,
+                                    onPlayTrack = { track -> playTrackInService(track) },
+                                    onAddToQueue = { track ->
+                                        mediaController?.addMediaItem(SongMediaControllerHelper.buildMediaItem(track))
+                                    },
+                                    onFindLyrics = { track ->
+                                        activeTrackId = track.id
+                                        viewModel.autoFetchLyricsForTrack(track)
+                                        navigateTopTab(HanFlowRoutes.LYRICS_LAB)
+                                    },
+                                    onRunDedupe = {
+                                        viewModel.runDedupeScan()
+                                        navigateTopTab(HanFlowRoutes.TOOLS_SETTINGS)
+                                    },
+                                    onDeleteTrack = viewModel::deleteSong
+                                )
+                            }
+
+                            composable(HanFlowRoutes.LYRICS_LAB) {
+                                LyricsLabScreen(
+                                    tracks = songs,
+                                    activeTrack = activeTrack,
+                                    positionMs = positionMs,
+                                    isFetchingLyrics = fetchingLyrics,
+                                    lyricsStatusMessage = lyricsStatusMessage,
+                                    studyMode = lyricsStudyMode,
+                                    showRomanization = dashboardState.settings.showRomanization,
+                                    abLoopEnabled = abLoopEnabled,
+                                    onSelectTrack = { track -> playTrackInService(track) },
+                                    onSeekTo = { ms -> mediaController?.seekTo(ms) },
+                                    onNudgeOffset = viewModel::updateSongTimingOffset,
+                                    onAutoFetchLyrics = viewModel::autoFetchLyricsForTrack,
+                                    onSavePastedLrc = viewModel::updateSongLrc,
+                                    onAiCleanLyrics = viewModel::aiCleanLyricsForTrack,
+                                    onToggleStudyMode = { lyricsStudyMode = it },
+                                    onToggleAbLoop = { abLoopEnabled = !abLoopEnabled },
+                                    onSpeakKorean = { text -> viewModel.speakKorean(text, dashboardState.settings.speechSpeed) },
+                                    onOpenFullSongStudio = { navController.navigate(HanFlowRoutes.SONG_STUDIO) }
+                                )
+                            }
+
+                            composable(HanFlowRoutes.LEARN_HUB) {
+                                LearnHubScreen(
+                                    coverageStats = coverageStats,
+                                    dueSrsCount = dashboardState.dueSrsCount,
+                                    streakDays = dashboardState.stats.streakDays,
+                                    failureProfiles = failureProfiles,
+                                    coachInsight = coachInsight,
+                                    onSpeakKorean = { text -> viewModel.speakKorean(text, dashboardState.settings.speechSpeed) },
+                                    onRequestCoachInsight = viewModel::triggerQuickCoachInsight,
+                                    onOpenCoreGroundingLab = { navController.navigate(HanFlowRoutes.CORE_GROUNDING_LAB) },
+                                    onOpenCurriculum = { navController.navigate(HanFlowRoutes.HOME) },
+                                    onOpenStoryMode = { navController.navigate(HanFlowRoutes.STORY_MODE) },
+                                    onOpenDramaSnippets = { navController.navigate(HanFlowRoutes.DRAMA_SNIPPETS) },
+                                    onOpenSpeak = { navController.navigate(HanFlowRoutes.SPEAK) },
+                                    onOpenTranslator = { navController.navigate(HanFlowRoutes.TRANSLATE) },
+                                    onOpenRead = { navController.navigate(HanFlowRoutes.READ) },
+                                    onOpenKeyboard = { navController.navigate(HanFlowRoutes.KEYBOARD_LAB) },
+                                    onOpenHandwriting = { navController.navigate(HanFlowRoutes.HANDWRITING_LAB) },
+                                    onOpenCommandChallenges = { navController.navigate(HanFlowRoutes.COMMAND_CHALLENGES) },
+                                    onOpenReviewQueue = { navController.navigate(HanFlowRoutes.REVIEW_QUEUE) },
+                                    onOpenImmersionHub = { tab -> navController.navigate(HanFlowRoutes.immersionHub(tab)) }
+                                )
+                            }
+
+                            composable(HanFlowRoutes.TOOLS_SETTINGS) {
+                                ToolsAndSettingsScreen(
+                                    settings = dashboardState.settings,
+                                    trackCount = songs.size,
+                                    installedModelCount = modelCatalogEntries.count { it.isInstalled },
+                                    dedupeScanning = dedupeScanning,
+                                    dedupeResult = dedupeResult,
+                                    onRunDedupeScan = viewModel::runDedupeScan,
+                                    onRemoveDuplicateTrack = { id ->
+                                        viewModel.deleteSong(id)
+                                        viewModel.runDedupeScan()
+                                    },
+                                    onOpenModelManager = { navController.navigate(HanFlowRoutes.LOCAL_MODELS_MANAGER) },
+                                    onOpenLanNode = {
+                                        viewModel.refreshLanNode()
+                                        navController.navigate(HanFlowRoutes.LAN_NODE)
+                                    },
+                                    serverConnected = lanNodeStatus != null,
+                                    serverActiveModel = lanNodeStatus?.activeModel.orEmpty(),
+                                    onAddSafFolder = viewModel::addSafMediaFolder,
+                                    onRemoveSafFolder = viewModel::removeSafMediaFolder,
+                                    onSetThemeMode = viewModel::setThemeMode,
+                                    onToggleStartupSound = viewModel::setStartupSoundEnabled,
+                                    onPlayTestChime = { viewModel.playStartupChime(forcePreview = true) },
+                                    onOpenFullSettings = { navController.navigate(HanFlowRoutes.SETTINGS) }
+                                )
+                            }
+
                             composable(HanFlowRoutes.HOME) {
                                 HomeScreen(
                                     state = dashboardState,
@@ -283,7 +529,20 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
                                     onStopSpeech = viewModel::stopSpeechCapture,
                                     onResetSpeech = viewModel::resetSpeechState,
                                     onSpeakKorean = { text, spd -> viewModel.speakKorean(text, spd) },
-                                    onScorePronunciation = viewModel::scorePronunciationReadBack
+                                    onScorePronunciation = viewModel::scorePronunciationReadBack,
+                                    onSwitchToSherpaOffline = {
+                                        viewModel.switchToBundledSherpaOffline {
+                                            navController.navigate(HanFlowRoutes.LOCAL_MODELS_MANAGER)
+                                        }
+                                    },
+                                    onOpenModelsManager = {
+                                        navController.navigate(HanFlowRoutes.LOCAL_MODELS_MANAGER)
+                                    },
+                                    serverDictationActive = lanDictationActive,
+                                    serverNodeName = pairedLanNode.nodeName.ifBlank { lanNodeStatus?.nodeName.orEmpty() },
+                                    serverActiveModel = lanNodeStatus?.activeModel.orEmpty(),
+                                    isServerTranscribing = lanTranscribing,
+                                    serverFallbackNotice = speechFallbackNotice
                                 )
                             }
 
@@ -361,6 +620,10 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
                                     onOpenLocalModelsManager = {
                                         viewModel.refreshLocalModelStatuses()
                                         navController.navigate(HanFlowRoutes.LOCAL_MODELS_MANAGER)
+                                    },
+                                    onOpenLanNode = {
+                                        viewModel.refreshLanNode()
+                                        navController.navigate(HanFlowRoutes.LAN_NODE)
                                     }
                                 )
                             }
@@ -615,25 +878,77 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
                                 LocalModelsManagerScreen(
                                     modelStatuses = localModelStatuses,
                                     catalogEntries = modelCatalogEntries,
+                                    activeModelSlotId = activeModelSlotId,
+                                    switchingModelSlotId = switchingModelSlotId,
                                     onDeviceSttAvailable = onDeviceSttAvailable,
                                     speechRamWarning = speechRamWarning,
                                     sherpaNativeReady = viewModel.sherpaNativeReady,
                                     sherpaStatusNote = viewModel.sherpaStatusNote,
                                     whisperNativeReady = viewModel.whisperNativeReady,
                                     whisperStatusNote = viewModel.whisperStatusNote,
+                                    runtimeCapabilities = viewModel.runtimeCapabilities,
                                     releaseModelsAfterSync = dashboardState.settings.releaseModelsAfterSync,
+                                    keepBundleArchive = dashboardState.settings.keepBundleArchive,
                                     downloadState = modelDownloadState,
                                     statusMessage = modelStatusMessage,
+                                    errorMessage = modelErrorMessage,
                                     onBack = { navController.popBackStack() },
                                     onToggleReleaseAfterSync = viewModel::setReleaseModelsAfterSync,
+                                    onToggleKeepBundleArchive = viewModel::setKeepBundleArchive,
                                     onDownloadSlot = viewModel::downloadLocalModel,
                                     onCancelDownload = viewModel::cancelLocalModelTransfer,
                                     onImportSlotUri = viewModel::importLocalModelFromSaf,
                                     onDeleteSlot = viewModel::deleteLocalModel,
-                                    onSelectSpeechModel = viewModel::selectSpeechCatalogModel,
-                                    onImportCustomBinUri = viewModel::importCustomBinSpeechModel,
-                                    onImportCustomOnnxTreeUri = viewModel::importCustomOnnxSpeechFolder,
-                                    onDeleteCatalogModel = viewModel::deleteCatalogModel
+                                    onSetActiveModel = viewModel::setActiveModel,
+                                    onImportFileIntoSlot = viewModel::importModelFileIntoSlot,
+                                    onImportFolderIntoSlot = viewModel::importModelFolderIntoSlot,
+                                    onImportCustomFile = viewModel::importIntoCustomSlotFile,
+                                    onImportCustomFolder = viewModel::importIntoCustomSlotFolder,
+                                    onReassignSlot = viewModel::reassignModelSlot,
+                                    onClearCatalogModel = viewModel::deleteCatalogModel,
+                                    benchmarkResults = benchmarkResults,
+                                    benchmarkingModelId = benchmarkingModelId,
+                                    onRunBenchmark = viewModel::runModelBenchmark,
+                                    pendingDuplicateImport = pendingDuplicateImport,
+                                    onResolveDuplicateImport = viewModel::resolveDuplicateCustomImport,
+                                    onDismissDuplicateImport = viewModel::dismissDuplicateCustomImport,
+                                    onClearAllCustoms = viewModel::clearAllCustomSlots,
+                                    onOpenLanNode = {
+                                        viewModel.refreshLanNode()
+                                        navController.navigate(HanFlowRoutes.LAN_NODE)
+                                    }
+                                )
+                            }
+
+                            composable(HanFlowRoutes.LAN_NODE) {
+                                LanNodeScreen(
+                                    pairedNode = pairedLanNode,
+                                    discoveredNodes = discoveredLanNodes,
+                                    isScanning = lanScanning,
+                                    discoveryError = lanDiscoveryError,
+                                    nodeStatus = lanNodeStatus,
+                                    remoteModels = lanRemoteModels,
+                                    isBusy = lanBusy,
+                                    transferProgress = lanTransferProgress,
+                                    statusMessage = lanStatusMessage,
+                                    errorMessage = lanErrorMessage,
+                                    onBack = {
+                                        viewModel.stopLanScan()
+                                        navController.popBackStack()
+                                    },
+                                    onStartScan = viewModel::startLanScan,
+                                    onStopScan = viewModel::stopLanScan,
+                                    onPairNode = viewModel::pairLanNode,
+                                    onRefreshNode = viewModel::refreshLanNode,
+                                    onPushModelUri = viewModel::pushModelToLanNode,
+                                    onCancelTransfer = viewModel::cancelLanTransfer,
+                                    onActivateRemoteModel = viewModel::activateLanModel,
+                                    onDeleteRemoteModel = viewModel::deleteLanModel,
+                                    onPullPreset = viewModel::pullLanPreset,
+                                    onRunControl = viewModel::runLanControl,
+                                    onSetThreads = viewModel::setLanThreads,
+                                    onUnpairNode = viewModel::unpairLanNode,
+                                    onClearFeedback = viewModel::clearLanFeedback
                                 )
                             }
 
@@ -669,6 +984,43 @@ fun HanFlowApp(viewModel: HanFlowViewModel = viewModel()) {
                     }
                 }
             }
+        }
+
+        if (showNowPlayingSheet && activeTrack != null) {
+            NowPlayingModalSheet(
+                track = activeTrack,
+                player = mediaController,
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = durationMs.takeIf { it > 0L } ?: activeTrack.durationMs,
+                playbackSpeed = playbackSpeed,
+                audioOnlyVideo = audioOnlyVideo,
+                abLoopEnabled = abLoopEnabled,
+                onDismiss = { showNowPlayingSheet = false },
+                onTogglePlayPause = {
+                    mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
+                },
+                onPrev = { mediaController?.seekToPreviousMediaItem() },
+                onNext = { mediaController?.seekToNextMediaItem() },
+                onSeekTo = { ms -> mediaController?.seekTo(ms) },
+                onSpeedChange = { spd ->
+                    playbackSpeed = spd
+                    mediaController?.setPlaybackSpeed(spd)
+                },
+                onToggleAudioOnly = { audioOnlyVideo = it },
+                onToggleAbLoop = { abLoopEnabled = !abLoopEnabled },
+                onOpenLyrics = {
+                    showNowPlayingSheet = false
+                    navigateTopTab(HanFlowRoutes.LYRICS_LAB)
+                }
+            )
+        }
+
+        if (showSplash) {
+            StartupSplashOverlay(
+                onFinish = { showSplash = false },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
     }

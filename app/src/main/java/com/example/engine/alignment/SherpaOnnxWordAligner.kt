@@ -1,46 +1,50 @@
 package com.example.engine.alignment
 
+import com.example.engine.speech.ModelBundleManager
+import com.example.engine.speech.RuntimeCapabilityProbe
+import com.example.engine.speech.SherpaOnnxNativeSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
- * Runtime contract bridging Tier 2 to a 16 KB page-aligned `sherpa-onnx` Android release (`v1.12.10+`).
- * The default implementation dynamically checks for `com.k2fsa.sherpa.onnx.OfflineRecognizer`
- * and `libsherpa-onnx-jni.so` so the base APK stays lean and never crashes when the optional AAR
- * is not bundled.
+ * Runtime contract bridging Tier 2 to the bundled 16 KB page-aligned `sherpa-onnx` v2.0.4 AAR
+ * (`libsherpa-onnx-jni.so`, static-linked ONNX Runtime).
  */
 interface SherpaOnnxRuntimeBridge {
     val isNativeLibraryAvailable: Boolean
     val runtimeVersionNote: String
 
-    fun initialize(modelPath: String, tokensPath: String, numThreads: Int = 2)
+    fun initialize(modelDir: File, numThreads: Int = 2)
     fun recognizeChunk(pcm16: ShortArray, sampleRate: Int, offsetMs: Long): List<EnergyAlignmentMath.RecognizedToken>
     fun release()
 }
 
-class ReflectiveSherpaOnnxBridge : SherpaOnnxRuntimeBridge {
-    private var initializedModelPath: String? = null
+/** Real bundled `sherpa-onnx` bridge invoking `com.k2fsa.sherpa.onnx.OfflineRecognizer`. */
+class BundledSherpaOnnxBridge(
+    private val slotId: String = "sherpa_zipformer_ko_int8"
+) : SherpaOnnxRuntimeBridge {
+    private var session: SherpaOnnxNativeSession? = null
 
-    override val isNativeLibraryAvailable: Boolean by lazy {
-        runCatching {
-            Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer")
-            true
-        }.getOrDefault(false)
-    }
+    override val isNativeLibraryAvailable: Boolean
+        get() = RuntimeCapabilityProbe.sherpaStatus.loadedOk
 
     override val runtimeVersionNote: String
-        get() = if (isNativeLibraryAvailable) {
-            "sherpa-onnx native runtime detected (target: v1.12.10+, 16 KB page-aligned)"
-        } else {
-            "Optional sherpa-onnx v1.12.10+ AAR (16 KB aligned) not bundled in base APK."
-        }
+        get() = RuntimeCapabilityProbe.sherpaStatus.detail
 
-    override fun initialize(modelPath: String, tokensPath: String, numThreads: Int) {
+    override fun initialize(modelDir: File, numThreads: Int) {
         if (!isNativeLibraryAvailable) {
             throw IllegalStateException(runtimeVersionNote)
         }
-        // Native session is created lazily once the optional sherpa-onnx v1.12.10+ AAR is dropped in app/libs/.
-        initializedModelPath = modelPath
+        val active = session
+        if (active != null && active.isLoaded) return
+        val newSession = SherpaOnnxNativeSession(slotId = slotId, numThreads = numThreads)
+        val res = newSession.load(modelDir = modelDir, language = "ko")
+        if (res.isFailure) {
+            newSession.release()
+            throw res.exceptionOrNull() ?: IllegalStateException("Failed to initialize sherpa-onnx aligner.")
+        }
+        session = newSession
     }
 
     override fun recognizeChunk(
@@ -48,39 +52,53 @@ class ReflectiveSherpaOnnxBridge : SherpaOnnxRuntimeBridge {
         sampleRate: Int,
         offsetMs: Long
     ): List<EnergyAlignmentMath.RecognizedToken> {
-        if (initializedModelPath == null) return emptyList()
-        return emptyList()
+        return session?.recognizeTokens(pcm16, sampleRate, offsetMs).orEmpty()
     }
 
     override fun release() {
-        initializedModelPath = null
+        runCatching { session?.release() }
+        session = null
     }
 }
 
 /**
- * Tier 2 — Precise (`sherpa-onnx` Forced Alignment, on-demand int8 model).
+ * Tier 2 — Precise (`sherpa-onnx` Forced Alignment, bundled runtime + single-bundle Korean int8 pack).
  * Processes audio in short per-line 16 kHz mono PCM chunks to stay safe on 4 GB–6 GB phones
- * and releases the native session immediately when requested.
+ * and recognizes verified ecosystem bundles (`filesDir/ecosystem/models/sherpa_zipformer_ko_int8/`).
  */
 class SherpaOnnxWordAligner(
     private val pcmDecoder: MediaCodecPcmDecoder,
     private val modelManager: LocalModelManager,
-    private val bridge: SherpaOnnxRuntimeBridge = ReflectiveSherpaOnnxBridge(),
+    private val bridge: SherpaOnnxRuntimeBridge = BundledSherpaOnnxBridge(),
     private val numThreads: Int = 2
 ) : WordAligner {
 
     override val engine: WordSyncEngine = WordSyncEngine.SHERPA_ONNX
 
-    fun isModelReady(): Boolean =
-        modelManager.isInstalled(LocalModelSlot.SHERPA_ONNX_MODEL) &&
+    private fun resolveBundleDir(): File {
+        val ecoDir = modelManager.modelDirFor("sherpa_zipformer_ko_int8")
+        if (LocalModelManager.validateOnnxModelDir(ecoDir, requiresTokensTxt = true).isValid) {
+            return ecoDir
+        }
+        // Fallback to legacy individual slot path if user installed older layout
+        return modelManager.fileFor(LocalModelSlot.SHERPA_ONNX_MODEL).parentFile ?: ecoDir
+    }
+
+    fun isModelReady(): Boolean {
+        val ecoDir = modelManager.modelDirFor("sherpa_zipformer_ko_int8")
+        if (LocalModelManager.validateOnnxModelDir(ecoDir, requiresTokensTxt = true).isValid) {
+            return true
+        }
+        return modelManager.isInstalled(LocalModelSlot.SHERPA_ONNX_MODEL) &&
             modelManager.isInstalled(LocalModelSlot.SHERPA_ONNX_TOKENS)
+    }
 
     fun isNativeReady(): Boolean = bridge.isNativeLibraryAvailable
 
     fun statusSummary(): String = when {
-        !isModelReady() -> "Model missing — open Local Models Manager to download or import int8 model."
-        !isNativeReady() -> "Model installed • ${bridge.runtimeVersionNote}"
-        else -> "Ready (16 KB aligned • int8 per-line chunking)"
+        !isNativeReady() -> RuntimeCapabilityProbe.sherpaStatus.detail
+        !isModelReady() -> "Runtime READY (v2.0.4) • Import single bundle (${ModelBundleManager.canonicalBundleFileName("sherpa_zipformer_ko_int8")}) to enable."
+        else -> "Ready (v2.0.4 bundled • 16 KB aligned • verified int8 bundle)"
     }
 
     override suspend fun alignLine(
@@ -90,19 +108,15 @@ class SherpaOnnxWordAligner(
         val startedNs = System.nanoTime()
         onProgress(0.1f)
 
-        if (!isModelReady()) {
-            throw IllegalStateException("sherpa-onnx int8 model or tokens file not installed. Open Settings → Local Models Manager.")
+        if (!isNativeReady()) {
+            throw IllegalStateException(RuntimeCapabilityProbe.sherpaStatus.detail)
         }
-        if (!bridge.isNativeLibraryAvailable) {
-            throw IllegalStateException(
-                "sherpa-onnx native AAR (v1.12.10+, 16 KB page-aligned) is not bundled in this APK. " +
-                    "Use Tier 1 (Energy + Syllables) now, or attach sherpa-onnx-1.12.10+.aar in app/libs/."
-            )
+        if (!isModelReady()) {
+            throw IllegalStateException("sherpa-onnx Korean int8 bundle not installed yet. Import ${ModelBundleManager.canonicalBundleFileName("sherpa_zipformer_ko_int8")} in Local Models Manager.")
         }
 
-        val modelPath = modelManager.fileFor(LocalModelSlot.SHERPA_ONNX_MODEL).absolutePath
-        val tokensPath = modelManager.fileFor(LocalModelSlot.SHERPA_ONNX_TOKENS).absolutePath
-        bridge.initialize(modelPath, tokensPath, numThreads = numThreads)
+        val bundleDir = resolveBundleDir()
+        bridge.initialize(bundleDir, numThreads = numThreads)
         val afterInitRam = MemoryMonitor.currentAppRamMb()
         onProgress(0.35f)
 
@@ -146,7 +160,7 @@ class SherpaOnnxWordAligner(
                 elapsedMs = elapsedMs,
                 peakMemMb = peakRam,
                 engine = engine,
-                note = if (recognized.isNotEmpty()) "Forced-aligned (int8)" else "Energy-refined fallback"
+                note = if (recognized.isNotEmpty()) "Forced-aligned (sherpa-onnx v2.0.4)" else "Energy-refined (no tokens matched)"
             )
         )
     }

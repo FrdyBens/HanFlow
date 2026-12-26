@@ -16,8 +16,8 @@ android {
     applicationId = "app.aestylla.hanflow"
     minSdk = 24
     targetSdk = 37
-    versionCode = 5
-    versionName = "1.51"
+    versionCode = 7
+    versionName = "2.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -67,6 +67,13 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    jniLibs {
+      // Keep 16 KB page-aligned 64-bit runtimes (arm64-v8a for devices, x86_64 for emulator); drop 32-bit bloat
+      excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**")
+      useLegacyPackaging = false
+    }
   }
 }
 
@@ -129,6 +136,8 @@ dependencies {
   implementation(libs.mlkit.translate)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  // Bundled official k2-fsa/sherpa-onnx v2.0.4 AAR (static-linked ORT, 16 KB ELF page-aligned, zero permissions)
+  implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

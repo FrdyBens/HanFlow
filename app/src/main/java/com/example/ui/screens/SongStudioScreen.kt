@@ -586,6 +586,11 @@ private fun SongPlayerWorkspace(
     var layerDraftRaw by remember { mutableStateOf("") }
     var layerDraftMakePrimary by remember { mutableStateOf(true) }
     var layerDraftBadge by remember { mutableStateOf<String?>(null) }
+    var layerDraftRepairEncoding by remember { mutableStateOf(false) }
+    var layerDraftStripPromo by remember { mutableStateOf(true) }
+    var layerDraftIgnoredRaw by remember { mutableStateOf("") }
+    var selectedSpeakerFilter by remember(track.id, primaryLayer?.id) { mutableStateOf<String?>(null) }
+    var repairViewEncoding by remember(track.id, primaryLayer?.id) { mutableStateOf(false) }
 
     // LRCLIB Search states
     var lrclibQuery by remember { mutableStateOf(listOf(track.title, track.artist).filter { it.isNotBlank() }.joinToString(" ")) }
@@ -792,6 +797,34 @@ private fun SongPlayerWorkspace(
                 Toast.makeText(context, parsed.detectionBadge(), Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(context, "Could not read lyric file.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Export current primary synced track back to YAML-synced format
+    val exportYamlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-yaml")
+    ) { uri: Uri? ->
+        val parsed = primaryParsed
+        if (uri != null && parsed != null) {
+            val docToExport = if (repairViewEncoding) {
+                LyricsfileParser.parseAuto(
+                    primaryLayer?.rawContent ?: track.lrcContent,
+                    parsed.format,
+                    LyricsfileParser.ParseOptions(repairEncoding = true)
+                )
+            } else {
+                parsed
+            }
+            val yamlOut = LyricsfileParser.serializeYaml(docToExport)
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(yamlOut.toByteArray(Charsets.UTF_8))
+                } ?: error("Could not open destination file.")
+            }.onSuccess {
+                Toast.makeText(context, "Exported YAML-synced lyrics!", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, err.message ?: "YAML export failed.", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -1026,18 +1059,96 @@ private fun SongPlayerWorkspace(
                             Spacer(Modifier.width(6.dp))
                             Text("Auto-Align Words (Offline)")
                         }
+                        if (primaryParsed != null && primaryLines.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = {
+                                    val safeTitle = track.title.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "lyrics" }
+                                    exportYamlLauncher.launch("${safeTitle}.yaml")
+                                },
+                                modifier = Modifier.height(48.dp).testTag("export_yaml_lyrics_button")
+                            ) {
+                                Text("Export YAML")
+                            }
+                        }
+                    }
+
+                    // Format badge + opt-in encoding repair + speaker filter pills
+                    if (primaryParsed != null) {
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                modifier = Modifier.testTag("lyric_format_badge")
+                            ) {
+                                Text(
+                                    primaryParsed.format.displayLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            if (primaryParsed.hasCorruptedEncoding) {
+                                FilterChip(
+                                    selected = repairViewEncoding,
+                                    onClick = { repairViewEncoding = !repairViewEncoding },
+                                    label = { Text(if (repairViewEncoding) "Encoding Repaired" else "Repair encoding?") },
+                                    modifier = Modifier.testTag("repair_encoding_toggle_chip")
+                                )
+                            }
+                            if (primaryParsed.promoLinesDetected > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                ) {
+                                    Text(
+                                        "${primaryParsed.promoLinesDetected} promo line(s)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (primaryParsed.detectedSpeakers.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FilterChip(
+                                    selected = selectedSpeakerFilter == null,
+                                    onClick = { selectedSpeakerFilter = null },
+                                    label = { Text("All") },
+                                    modifier = Modifier.testTag("speaker_filter_all")
+                                )
+                                primaryParsed.detectedSpeakers.forEach { spk ->
+                                    val label = if (repairViewEncoding) LyricsfileParser.repairCorruptedEncoding(spk) else spk
+                                    FilterChip(
+                                        selected = selectedSpeakerFilter == spk,
+                                        onClick = { selectedSpeakerFilter = if (selectedSpeakerFilter == spk) null else spk },
+                                        label = { Text(label) },
+                                        modifier = Modifier.testTag("speaker_filter_$spk")
+                                    )
+                                }
+                            }
+                        }
                     }
                     if (!alignmentStatusMessage.isNullOrBlank()) {
                         Spacer(Modifier.height(6.dp))
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
-                            modifier = Modifier.fillMaxWidth()
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth().testTag("alignment_status_chip")
                         ) {
                             Text(
                                 alignmentStatusMessage,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
@@ -1189,7 +1300,7 @@ private fun SongPlayerWorkspace(
                     }
                 }
             } else {
-                itemsIndexed(primaryLines, key = { idx, line -> "${idx}_${line.text.hashCode()}" }) { idx, line ->
+                itemsIndexed(primaryLines, key = { idx, line -> "${idx}_${line.startMs ?: 0L}_${line.text.hashCode()}" }) { idx, line ->
                     val isActive = idx in activeIndices
                     val isSelected = idx == selectedLineIndex
                     val showPrimaryText = primaryLayer?.isVisible ?: true
@@ -1199,19 +1310,27 @@ private fun SongPlayerWorkspace(
                     } else -1
                     val hasKorean = remember(line.text) { HangulTextHelper.containsHangul(line.text) }
 
+                    val isSpeakerHighlighted = selectedSpeakerFilter != null && line.speaker == selectedSpeakerFilter
+                    val displaySpeaker = line.speaker?.takeIf { it.isNotBlank() }?.let {
+                        if (repairViewEncoding) LyricsfileParser.repairCorruptedEncoding(it) else it
+                    }
+                    val displayLineText = if (repairViewEncoding) LyricsfileParser.repairCorruptedEncoding(line.text) else line.text
                     Surface(
                         onClick = { selectedLineIndex = idx },
                         shape = RoundedCornerShape(14.dp),
                         color = when {
                             isSelected && syncModeActive -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
                             isActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.68f)
+                            isSpeakerHighlighted -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
+                            line.isInstrumental -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                             else -> MaterialTheme.colorScheme.surface
                         },
                         border = BorderStroke(
-                            width = if (isSelected || isActive) 1.5.dp else 1.dp,
+                            width = if (isSelected || isActive || isSpeakerHighlighted) 1.5.dp else 1.dp,
                             color = when {
                                 isSelected && syncModeActive -> MaterialTheme.colorScheme.secondary
                                 isActive -> MaterialTheme.colorScheme.primary
+                                isSpeakerHighlighted -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.outlineVariant
                             }
                         ),
@@ -1223,24 +1342,54 @@ private fun SongPlayerWorkspace(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                TextButton(
-                                    onClick = {
-                                        selectedLineIndex = idx
-                                        line.startMs?.let { s ->
-                                            mediaController?.seekTo((s + track.timingOffsetMs).coerceAtLeast(0L))
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(48.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    val timeStr = line.startMs?.let { LrcParser.formatTimestamp(it) } ?: "--:--.--"
-                                    val endStr = line.endMs?.let { " → ${LrcParser.formatTimestamp(it)}" }.orEmpty()
-                                    val spk = line.speaker?.takeIf { it.isNotBlank() }?.let { "[$it] " }.orEmpty()
-                                    Text(
-                                        "$spk$timeStr$endStr",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
-                                    )
+                                    TextButton(
+                                        onClick = {
+                                            selectedLineIndex = idx
+                                            line.startMs?.let { s ->
+                                                mediaController?.seekTo((s + track.timingOffsetMs).coerceAtLeast(0L))
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        val timeStr = line.startMs?.let { LrcParser.formatTimestamp(it) } ?: "--:--.--"
+                                        val endStr = line.endMs?.let { " → ${LrcParser.formatTimestamp(it)}" }.orEmpty()
+                                        Text(
+                                            "$timeStr$endStr",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                                        )
+                                    }
+                                    if (displaySpeaker != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer
+                                        ) {
+                                            Text(
+                                                displaySpeaker,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    if (line.isInstrumental) {
+                                        Text(
+                                            "♪ Rest",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else if (line.isPromoOrNoise) {
+                                        Text(
+                                            "Promo",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     // Compare alignment engines on this line
@@ -1430,10 +1579,14 @@ private fun SongPlayerWorkspace(
                                         }
                                     }
                                 } else {
-                                    // English-only / non-Hangul line rendered muted plain text
+                                    // Non-Hangul / instrumental / promo line rendered clearly
                                     Text(
-                                        line.text,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        text = if (line.isInstrumental) "— Instrumental / Rest —" else displayLineText,
+                                        color = if (line.isPromoOrNoise) {
+                                            MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                        },
                                         style = MaterialTheme.typography.bodyMedium
                                     )
                                 }
@@ -1730,12 +1883,35 @@ private fun SongPlayerWorkspace(
                         value = layerDraftRaw,
                         onValueChange = {
                             layerDraftRaw = it
-                            layerDraftBadge = if (it.isNotBlank()) LyricsfileParser.parseAuto(it).detectionBadge() else null
+                            layerDraftBadge = if (it.isNotBlank()) {
+                                val opts = LyricsfileParser.ParseOptions(
+                                    repairEncoding = layerDraftRepairEncoding,
+                                    stripPromoLines = layerDraftStripPromo,
+                                    ignoredPatterns = LyricsfileParser.parseIgnoredPatterns(layerDraftIgnoredRaw)
+                                )
+                                LyricsfileParser.parseAuto(it, options = opts).detectionBadge()
+                            } else null
                         },
-                        placeholder = { Text("Paste Lyricsfile YAML, [mm:ss.xx] LRC, or plain lyrics...") },
+                        placeholder = { Text("Paste YAML-synced, [mm:ss.xx] LRC, or plain lyrics...") },
                         minLines = 5,
                         maxLines = 9,
                         modifier = Modifier.fillMaxWidth().testTag("layer_raw_input")
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = layerDraftStripPromo, onCheckedChange = { layerDraftStripPromo = it })
+                        Text("Strip promo / URL watermark lines", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = layerDraftRepairEncoding, onCheckedChange = { layerDraftRepairEncoding = it })
+                        Text("Repair encoding (Ros? → Rosé, won?t → won't)", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedTextField(
+                        value = layerDraftIgnoredRaw,
+                        onValueChange = { layerDraftIgnoredRaw = it },
+                        label = { Text("Ignore lines containing (comma separated)") },
+                        placeholder = { Text("e.g. kpoplrcfiles, <follow us") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("layer_ignored_patterns_input")
                     )
                 }
             },
@@ -1743,13 +1919,23 @@ private fun SongPlayerWorkspace(
                 Button(
                     onClick = {
                         if (layerDraftRaw.isNotBlank()) {
-                            val parsed = LyricsfileParser.parseAuto(layerDraftRaw)
+                            val opts = LyricsfileParser.ParseOptions(
+                                repairEncoding = layerDraftRepairEncoding,
+                                stripPromoLines = layerDraftStripPromo,
+                                ignoredPatterns = LyricsfileParser.parseIgnoredPatterns(layerDraftIgnoredRaw)
+                            )
+                            val parsed = LyricsfileParser.parseAuto(layerDraftRaw, options = opts)
+                            val normalizedRaw = if (layerDraftRepairEncoding || layerDraftStripPromo || layerDraftIgnoredRaw.isNotBlank()) {
+                                LyricsfileParser.serialize(parsed)
+                            } else {
+                                layerDraftRaw
+                            }
                             onSaveLayer(
                                 null,
                                 layerDraftName.ifBlank { parsed.format.displayLabel },
                                 layerDraftLang.ifBlank { "ko" },
                                 parsed.format.dbValue,
-                                layerDraftRaw,
+                                normalizedRaw,
                                 parsed.lines.size,
                                 parsed.hasWordTiming,
                                 layerDraftMakePrimary
@@ -1977,8 +2163,15 @@ private fun SongPlayerWorkspace(
             )
         }
         val selLine = primaryLines.getOrNull(selectedLineIndex)
+        val effectiveDefaultEngine = com.example.engine.speech.NativeRuntimeAvailability.resolveAlignmentEngine(
+            requested = selectedWordSyncEngine,
+            whisperNativeLoaded = com.example.engine.speech.NativeRuntimeAvailability.isWhisperCppAvailable() &&
+                whisperReadyLabel.startsWith("Ready", ignoreCase = true),
+            sherpaNativeLoaded = com.example.engine.speech.NativeRuntimeAvailability.isSherpaOnnxAvailable(),
+            sherpaModelReady = sherpaReadyLabel.startsWith("Ready", ignoreCase = true)
+        ).engine
         AutoAlignSetupDialog(
-            defaultEngine = selectedWordSyncEngine,
+            defaultEngine = effectiveDefaultEngine,
             selectedLineIndex = selectedLineIndex,
             selectedLineText = selLine?.text,
             totalTimedLines = primaryLines.size,
@@ -1986,7 +2179,10 @@ private fun SongPlayerWorkspace(
             whisperReadyLabel = whisperReadyLabel,
             onRunFullLayer = { engine ->
                 showAutoAlignDialog = false
-                val reqs = primaryLines.mapIndexed { idx, l -> buildRequest(idx, l) }
+                val reqs = primaryLines.mapIndexedNotNull { idx, l ->
+                    if (l.isInstrumental || l.isPromoOrNoise || l.isIgnored || l.text.isBlank()) null
+                    else buildRequest(idx, l)
+                }
                 onRunWordAlignment(track, activeLayerId, engine, reqs)
             },
             onRunSingleLine = { engine ->

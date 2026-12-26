@@ -1,6 +1,5 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -10,83 +9,83 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-private val LightColors = lightColorScheme(
-    primary = InkIndigo,
-    onPrimary = Color.White,
-    primaryContainer = InkIndigoContainer,
-    onPrimaryContainer = OnInkIndigoContainer,
-    secondary = PersimmonCoral,
-    onSecondary = Color.White,
-    secondaryContainer = PersimmonContainer,
-    onSecondaryContainer = OnPersimmonContainer,
-    tertiary = CeladonJade,
-    onTertiary = Color.White,
-    tertiaryContainer = CeladonContainer,
-    onTertiaryContainer = OnCeladonContainer,
-    background = HanjiBackground,
-    onBackground = MeokTextPrimary,
-    surface = HanjiSurface,
-    onSurface = MeokTextPrimary,
-    surfaceVariant = HanjiSurfaceVariant,
-    onSurfaceVariant = MeokTextSecondary,
-    surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFFDFBF7),
-    surfaceContainer = HanjiSurfaceVariant,
-    surfaceContainerHigh = HanjiSurfaceContainerHigh,
-    surfaceContainerHighest = Color(0xFFE1D8CA),
-    outline = HanjiOutline,
-    outlineVariant = HanjiOutlineVariant,
-    error = PersimmonCoral,
-    onError = Color.White,
-    errorContainer = PersimmonContainer,
-    onErrorContainer = OnPersimmonContainer
+private val HanFlowDarkColors = darkColorScheme(
+    primary = CeladonAccent,
+    onPrimary = Color(0xFF052422),
+    primaryContainer = CeladonAccentContainer,
+    onPrimaryContainer = OnCeladonAccentContainer,
+    secondary = IceBlueSecondary,
+    onSecondary = Color(0xFF07232E),
+    secondaryContainer = IceBlueContainer,
+    onSecondaryContainer = OnIceBlueContainer,
+    tertiary = CeladonAccentBright,
+    onTertiary = Color(0xFF052422),
+    tertiaryContainer = CeladonAccentContainer,
+    onTertiaryContainer = OnCeladonAccentContainer,
+    background = ObsidianBg,
+    onBackground = ObsidianTextPrimary,
+    surface = ObsidianSurface,
+    onSurface = ObsidianTextPrimary,
+    surfaceVariant = ObsidianSurfaceVariant,
+    onSurfaceVariant = ObsidianTextSecondary,
+    surfaceContainerLowest = Color(0xFF07090D),
+    surfaceContainerLow = Color(0xFF0E1118),
+    surfaceContainer = ObsidianSurfaceVariant,
+    surfaceContainerHigh = ObsidianSurfaceHigh,
+    surfaceContainerHighest = ObsidianSurfaceHighest,
+    outline = ObsidianOutline,
+    outlineVariant = ObsidianOutlineVariant,
+    error = StatusCoral,
+    onError = Color(0xFF3E0A0A),
+    errorContainer = StatusCoralContainer,
+    onErrorContainer = OnStatusCoralContainer
 )
 
-private val DarkColors = darkColorScheme(
-    primary = NightIndigo,
-    onPrimary = Color(0xFF0A1D56),
-    primaryContainer = NightIndigoContainer,
-    onPrimaryContainer = Color(0xFFDCE4FA),
-    secondary = NightCoral,
-    onSecondary = Color(0xFF470D09),
-    secondaryContainer = NightCoralContainer,
-    onSecondaryContainer = Color(0xFFFFDAD6),
-    tertiary = NightJade,
-    onTertiary = Color(0xFF003731),
-    tertiaryContainer = NightJadeContainer,
-    onTertiaryContainer = Color(0xFFBEF2EA),
-    background = NightBackground,
-    onBackground = NightTextPrimary,
-    surface = NightSurface,
-    onSurface = NightTextPrimary,
-    surfaceVariant = NightSurfaceVariant,
-    onSurfaceVariant = NightTextSecondary,
-    surfaceContainerLowest = Color(0xFF0C0F14),
-    surfaceContainerLow = Color(0xFF151821),
-    surfaceContainer = NightSurfaceVariant,
-    surfaceContainerHigh = NightSurfaceContainerHigh,
-    surfaceContainerHighest = Color(0xFF353C4E),
-    outline = NightOutline,
-    outlineVariant = NightOutlineVariant,
-    error = NightCoral,
-    onError = Color(0xFF470D09),
-    errorContainer = NightCoralContainer,
-    onErrorContainer = Color(0xFFFFDAD6)
+private val HanFlowLightColors = lightColorScheme(
+    primary = LightCeladon,
+    onPrimary = Color.White,
+    primaryContainer = LightCeladonContainer,
+    onPrimaryContainer = OnLightCeladonContainer,
+    secondary = Color(0xFF0E7490),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFCFFAFE),
+    onSecondaryContainer = Color(0xFF083344),
+    tertiary = LightCeladon,
+    onTertiary = Color.White,
+    tertiaryContainer = LightCeladonContainer,
+    onTertiaryContainer = OnLightCeladonContainer,
+    background = LightBg,
+    onBackground = LightTextPrimary,
+    surface = LightSurface,
+    onSurface = LightTextPrimary,
+    surfaceVariant = LightSurfaceVariant,
+    onSurfaceVariant = LightTextSecondary,
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFFAFBFD),
+    surfaceContainer = LightSurfaceVariant,
+    surfaceContainerHigh = LightSurfaceHigh,
+    surfaceContainerHighest = Color(0xFFD9DFE9),
+    outline = LightOutline,
+    outlineVariant = LightOutlineVariant,
+    error = LightCoral,
+    onError = Color.White,
+    errorContainer = LightCoralContainer,
+    onErrorContainer = Color(0xFF7F1D1D)
 )
 
 val HanFlowShapes = Shapes(
     small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(24.dp)
 )
 
 @Composable
 fun HanFlowTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColors else LightColors
+    val colorScheme = if (darkTheme) HanFlowDarkColors else HanFlowLightColors
     MaterialTheme(
         colorScheme = colorScheme,
         typography = Typography,

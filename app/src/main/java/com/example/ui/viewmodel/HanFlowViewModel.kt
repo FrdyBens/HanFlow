@@ -76,8 +76,32 @@ import com.example.engine.alignment.WhisperCppWordAligner
 import com.example.engine.alignment.WordAlignmentCoordinator
 import com.example.engine.alignment.WordSyncEngine
 import com.example.engine.core.LocalLiveDirector
+import android.util.Log
 import com.example.engine.speech.LocalModelRamGate
+import com.example.engine.speech.ModelBenchmark
+import com.example.engine.speech.ModelBenchmarkResult
+import com.example.engine.speech.ModelBundleManager
+import com.example.engine.speech.ModelRegistry
+import com.example.engine.speech.NativeRuntimeStatus
+import com.example.engine.speech.OfflineMicCapture
+import com.example.engine.speech.NativeRuntimeAvailability
+import com.example.engine.speech.RuntimeCapabilityProbe
 import com.example.engine.speech.SpeechEngineManager
+import android.provider.OpenableColumns
+import com.example.engine.lan.DiscoveredLanNode
+import com.example.engine.lan.LanControlAction
+import com.example.engine.lan.LanNodeClient
+import com.example.engine.lan.LanNodeDiscovery
+import com.example.engine.lan.LanNodeStatus
+import com.example.engine.lan.LanPullableModelPreset
+import com.example.engine.lan.LanRemoteModel
+import com.example.engine.lan.LanTransferNotificationHelper
+import com.example.engine.lan.PairedLanNodeConfig
+import com.example.engine.lan.TransferDirection
+import com.example.engine.lan.TransferProgress
+import com.example.media.DedupeScanResult
+import com.example.media.MediaDeduplicator
+import com.example.media.StartupChimePlayer
 import com.example.ui.screens.ModelDownloadProgressState
 import com.google.mlkit.vision.digitalink.recognition.Ink
 import kotlinx.coroutines.CancellationException
@@ -89,6 +113,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -98,6 +123,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+
+data class PendingDuplicateCustomImport(
+    val uri: Uri,
+    val fileName: String?,
+    val sizeBytes: Long,
+    val sha256: String?,
+    val existingEntry: ModelCatalogEntity
+)
 
 data class HanFlowDashboardState(
     val stats: UserStatsEntity = UserStatsEntity(),
@@ -163,6 +196,10 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
     )
     private val backupManager = BackupManager(db, settingsRepo)
     private val driveBackupClient = GoogleDriveBackupClient(application)
+    private val lanNodeDiscovery = LanNodeDiscovery(application)
+    private val lanNodeClient = LanNodeClient(application)
+    private val lanNotifications = LanTransferNotificationHelper(application)
+    private var lanTransferJob: Job? = null
 
     val coreWordsFlow: StateFlow<List<CoreWordEntity>> = coreLearningRepository.allCoreWords
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -190,6 +227,51 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
 
     val settingsFlow: StateFlow<UserSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettings())
+
+    val pairedLanNodeFlow: StateFlow<PairedLanNodeConfig> = settingsFlow
+        .map { s ->
+            PairedLanNodeConfig(
+                host = s.lanNodeHost,
+                port = s.lanNodePort,
+                nodeName = s.lanNodeName,
+                deviceId = s.lanNodeDeviceId,
+                deviceKeyHex = s.lanNodeDeviceKeyHex,
+                certSha256 = s.lanNodeCertSha256
+            )
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PairedLanNodeConfig())
+
+    val discoveredLanNodesFlow: StateFlow<List<DiscoveredLanNode>> = lanNodeDiscovery.discoveredNodes
+    val lanScanningFlow: StateFlow<Boolean> = lanNodeDiscovery.isScanning
+    val lanDiscoveryErrorFlow: StateFlow<String?> = lanNodeDiscovery.lastError
+
+    private val _lanNodeStatus = MutableStateFlow<LanNodeStatus?>(null)
+    val lanNodeStatusFlow: StateFlow<LanNodeStatus?> = _lanNodeStatus.asStateFlow()
+
+    private val _lanRemoteModels = MutableStateFlow<List<LanRemoteModel>>(emptyList())
+    val lanRemoteModelsFlow: StateFlow<List<LanRemoteModel>> = _lanRemoteModels.asStateFlow()
+
+    private val _lanBusy = MutableStateFlow(false)
+    val lanBusyFlow: StateFlow<Boolean> = _lanBusy.asStateFlow()
+
+    private val _lanTransferProgress = MutableStateFlow<TransferProgress?>(null)
+    val lanTransferProgressFlow: StateFlow<TransferProgress?> = _lanTransferProgress.asStateFlow()
+
+    private val _lanStatusMessage = MutableStateFlow<String?>(null)
+    val lanStatusMessageFlow: StateFlow<String?> = _lanStatusMessage.asStateFlow()
+
+    private val _lanErrorMessage = MutableStateFlow<String?>(null)
+    val lanErrorMessageFlow: StateFlow<String?> = _lanErrorMessage.asStateFlow()
+
+    private val _lanTranscribing = MutableStateFlow(false)
+    val lanTranscribingFlow: StateFlow<Boolean> = _lanTranscribing.asStateFlow()
+
+    private val _speechFallbackNotice = MutableStateFlow<String?>(null)
+    val speechFallbackNoticeFlow: StateFlow<String?> = _speechFallbackNotice.asStateFlow()
+
+    val lanDictationActiveFlow: StateFlow<Boolean> = combine(pairedLanNodeFlow, _lanNodeStatus) { cfg, st ->
+        cfg.isPaired && st != null && !st.activeModel.isNullOrBlank()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val availableModelsFlow: StateFlow<List<GeminiModelInfo>> = settingsFlow
         .map { decodeCachedModels(it.cachedModelsJson) }
@@ -231,6 +313,30 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
 
     private val _speechRamWarning = MutableStateFlow<String?>(null)
     val speechRamWarningFlow: StateFlow<String?> = _speechRamWarning.asStateFlow()
+
+    // Single source of truth for active Offline AI model slot (persisted in DataStore)
+    private val _activeModelSlotId = MutableStateFlow<String?>(null)
+    val activeModelSlotIdFlow: StateFlow<String?> = _activeModelSlotId.asStateFlow()
+    private val _switchingModelSlotId = MutableStateFlow<String?>(null)
+    val switchingModelSlotIdFlow: StateFlow<String?> = _switchingModelSlotId.asStateFlow()
+    private val _modelErrorMessage = MutableStateFlow<String?>(null)
+    val modelErrorMessageFlow: StateFlow<String?> = _modelErrorMessage.asStateFlow()
+
+    // HanFlow 2.0 flows: Dedupe, Model Benchmarks, Lyrics status
+    private val _dedupeScanning = MutableStateFlow(false)
+    val dedupeScanningFlow: StateFlow<Boolean> = _dedupeScanning.asStateFlow()
+    private val _dedupeResult = MutableStateFlow<DedupeScanResult?>(null)
+    val dedupeResultFlow: StateFlow<DedupeScanResult?> = _dedupeResult.asStateFlow()
+
+    private val _benchmarkResults = MutableStateFlow<Map<String, ModelBenchmarkResult>>(emptyMap())
+    val benchmarkResultsFlow: StateFlow<Map<String, ModelBenchmarkResult>> = _benchmarkResults.asStateFlow()
+    private val _benchmarkingModelId = MutableStateFlow<String?>(null)
+    val benchmarkingModelIdFlow: StateFlow<String?> = _benchmarkingModelId.asStateFlow()
+
+    private val _fetchingLyrics = MutableStateFlow(false)
+    val fetchingLyricsFlow: StateFlow<Boolean> = _fetchingLyrics.asStateFlow()
+    private val _lyricsStatusMessage = MutableStateFlow<String?>(null)
+    val lyricsStatusMessageFlow: StateFlow<String?> = _lyricsStatusMessage.asStateFlow()
 
     private val _globalAlert = MutableStateFlow<String?>(null)
     val globalAlert: StateFlow<String?> = _globalAlert.asStateFlow()
@@ -322,13 +428,19 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
     val modelDownloadState: StateFlow<ModelDownloadProgressState?> = _modelDownloadState.asStateFlow()
     private val _modelStatusMessage = MutableStateFlow<String?>(null)
     val modelStatusMessage: StateFlow<String?> = _modelStatusMessage.asStateFlow()
+    private val _pendingDuplicateImport = MutableStateFlow<PendingDuplicateCustomImport?>(null)
+    val pendingDuplicateImport: StateFlow<PendingDuplicateCustomImport?> = _pendingDuplicateImport.asStateFlow()
     private var alignmentJob: Job? = null
     private var modelTransferJob: Job? = null
+    private var offlineMicJob: Job? = null
+    private val offlineMicCapture = OfflineMicCapture()
 
-    val sherpaNativeReady: Boolean get() = sherpaAligner.isNativeReady()
-    val whisperNativeReady: Boolean get() = whisperAligner.isNativeReady()
+    val sherpaNativeReady: Boolean get() = RuntimeCapabilityProbe.sherpaStatus.loadedOk
+    val whisperNativeReady: Boolean get() = RuntimeCapabilityProbe.whisperStatus.loadedOk
     val sherpaStatusNote: String get() = sherpaAligner.statusSummary()
     val whisperStatusNote: String get() = whisperAligner.statusSummary()
+    val runtimeCapabilities: List<NativeRuntimeStatus>
+        get() = RuntimeCapabilityProbe.allStatuses(onDeviceSttAvailable.value)
 
     val dashboardState: StateFlow<HanFlowDashboardState> = combine(
         db.userStatsDao().observeStats(),
@@ -379,12 +491,51 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
                 .filter { it.id !in existingModels }
                 .map { spec ->
                     spec.toEntity(
-                        isInstalled = spec.id == "android_on_device",
-                        isActive = spec.id == "android_on_device"
+                        isInstalled = spec.id == ModelRegistry.BUILTIN_SLOT_ID,
+                        isActive = false
                     )
                 }
             if (missingOfficial.isNotEmpty()) {
                 db.modelCatalogDao().upsertAll(missingOfficial)
+            }
+            // Restore persisted activeModelSlotId from DataStore & rebind engine cleanly
+            val allModels = db.modelCatalogDao().getAll()
+            val persistedSlotId = settingsRepo.settingsFlow.first().activeModelSlotId
+            val restoredCandidate = ModelRegistry.resolveActiveSlotOnRestore(
+                persistedSlotId = persistedSlotId,
+                entries = allModels,
+                isSlotFilesValid = { entry -> localModelManager.validateSlotFiles(entry).isValid }
+            )
+            // Never keep an unbundled whisper.cpp slot as active when a working engine is available.
+            val candidateEntry = allModels.firstOrNull { it.id == restoredCandidate }
+            val resolvedSlotId = if (
+                candidateEntry?.engineFamily == "whisper_cpp" &&
+                !NativeRuntimeAvailability.isWhisperCppAvailable()
+            ) {
+                val workingSherpa = allModels.firstOrNull {
+                    it.engineFamily == "sherpa_onnx" &&
+                        it.role == "speech_asr" &&
+                        it.isInstalled &&
+                        NativeRuntimeAvailability.isSherpaOnnxAvailable() &&
+                        localModelManager.validateSlotFiles(it).isValid
+                }
+                workingSherpa?.id ?: ModelRegistry.BUILTIN_SLOT_ID
+            } else {
+                restoredCandidate
+            }
+            _activeModelSlotId.value = resolvedSlotId
+            if (resolvedSlotId != persistedSlotId) {
+                settingsRepo.setActiveModelSlotId(resolvedSlotId)
+                Log.w("HanFlowModels", "Persisted slot '$persistedSlotId' was unavailable on startup; defaulted to '$resolvedSlotId'.")
+            } else {
+                Log.i("HanFlowModels", "Restored activeModelSlotId='$resolvedSlotId' from DataStore.")
+            }
+            db.modelCatalogDao().setActiveForRole("speech_asr", resolvedSlotId)
+            val resolvedEntry = allModels.firstOrNull { it.id == resolvedSlotId }
+            if (resolvedEntry != null) {
+                val restoreOutcome = speechEngineManager.activateModel(resolvedEntry)
+                _speechRamWarning.value = restoreOutcome.memoryCheck.warningMessage
+                Log.i("HanFlowModels", "Startup engine rebind: ${restoreOutcome.note}")
             }
         }
         handwritingRecognizer.checkModelDownloaded()
@@ -442,6 +593,138 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             settingsRepo.setAudioOnlyDramaMode(enabled)
         }
+    }
+
+    // ---------------- HanFlow 2.0: Theme, Chime, SAF Folders, Dedupe, Benchmarks & Lyrics ----------------
+
+    fun setThemeMode(mode: String) {
+        viewModelScope.launch { settingsRepo.setThemeMode(mode) }
+    }
+
+    fun setStartupSoundEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setStartupSoundEnabled(enabled) }
+    }
+
+    fun playStartupChime(forcePreview: Boolean = false) {
+        viewModelScope.launch {
+            val enabled = forcePreview || settingsFlow.value.startupSoundEnabled
+            StartupChimePlayer.playIfAllowed(getApplication(), enabled)
+        }
+    }
+
+    fun addSafMediaFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            settingsRepo.addSafFolderUri(treeUri.toString())
+            _globalAlert.value = "Linked SAF media folder."
+        }
+    }
+
+    fun removeSafMediaFolder(uriString: String) {
+        viewModelScope.launch {
+            settingsRepo.removeSafFolderUri(uriString)
+        }
+    }
+
+    fun runDedupeScan() {
+        if (_dedupeScanning.value) return
+        viewModelScope.launch {
+            _dedupeScanning.value = true
+            runCatching {
+                MediaDeduplicator.scanLibrary(getApplication(), songsFlow.value)
+            }.onSuccess { result ->
+                _dedupeResult.value = result
+            }.onFailure { err ->
+                _dedupeResult.value = DedupeScanResult(
+                    scannedCount = songsFlow.value.size,
+                    hashedCount = 0,
+                    groups = emptyList(),
+                    note = "Scan error: ${err.message ?: "Could not inspect library URIs."}"
+                )
+            }
+            _dedupeScanning.value = false
+        }
+    }
+
+    fun runModelBenchmark(entry: ModelCatalogEntity) {
+        if (_benchmarkingModelId.value != null) return
+        viewModelScope.launch {
+            _benchmarkingModelId.value = entry.id
+            runCatching {
+                ModelBenchmark.runBenchmark(getApplication(), entry, localModelManager)
+            }.onSuccess { result ->
+                _benchmarkResults.value = _benchmarkResults.value + (entry.id to result)
+                _speechRamWarning.value = result.ramWarning
+            }.onFailure { err ->
+                _modelStatusMessage.value = "Benchmark failed: ${err.message}"
+            }
+            _benchmarkingModelId.value = null
+        }
+    }
+
+    fun autoFetchLyricsForTrack(track: SongTrackEntity) {
+        if (_fetchingLyrics.value) return
+        viewModelScope.launch {
+            _fetchingLyrics.value = true
+            _lyricsStatusMessage.value = "Searching LRCLIB for \"${track.title}\"..."
+            val query = "${track.title} ${track.artist}".trim()
+            com.example.engine.LrclibClient.search(query).fold(
+                onSuccess = { results ->
+                    val best = results.firstOrNull { !it.syncedLyrics.isNullOrBlank() }
+                        ?: results.firstOrNull { !it.plainLyrics.isNullOrBlank() }
+                    val raw = best?.syncedLyrics ?: best?.plainLyrics
+                    if (!raw.isNullOrBlank()) {
+                        songRepository.updateSongLrc(track.id, raw)
+                        _lyricsStatusMessage.value = "Cached ${best?.formatSummary ?: "lyrics"} from LRCLIB."
+                    } else {
+                        _lyricsStatusMessage.value = "No match found on LRCLIB — tap Paste LRC to add manually."
+                    }
+                },
+                onFailure = { err ->
+                    _lyricsStatusMessage.value = err.message ?: "LRCLIB unavailable offline — use Paste LRC."
+                }
+            )
+            _fetchingLyrics.value = false
+        }
+    }
+
+    fun aiCleanLyricsForTrack(track: SongTrackEntity) {
+        viewModelScope.launch {
+            val raw = track.lrcContent.trim()
+            if (raw.isEmpty()) {
+                _lyricsStatusMessage.value = "No lyrics to clean yet."
+                return@launch
+            }
+            // Strip blank duplicate tags & normalize whitespace cleanly offline first
+            val cleaned = raw.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.matches(Regex("""^\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?]$""")) }
+                .joinToString("\n")
+            songRepository.updateSongLrc(track.id, cleaned)
+            _lyricsStatusMessage.value = "Cleaned ${raw.lines().size - cleaned.lines().size} empty/malformed lines."
+        }
+    }
+
+    fun triggerQuickCoachInsight() {
+        val profiles = failureProfilesFlow.value
+        val rankedTags = listOf(
+            "wrong_noun" to profiles.sumOf { it.wrongNounCount },
+            "wrong_particle" to profiles.sumOf { it.wrongParticleCount },
+            "word_order" to profiles.sumOf { it.wordOrderCount },
+            "vowel_misheard" to profiles.sumOf { it.vowelMisheardCount },
+            "hesitation" to profiles.sumOf { it.hesitationCount },
+            "backspace_spike" to profiles.sumOf { it.backspaceSpikeCount }
+        ).filter { it.second > 0 }.sortedByDescending { it.second }.take(3).map { it.first }
+        val tags = if (rankedTags.isEmpty()) listOf("general_review") else rankedTags
+        val snap = localLiveDirector.snapshot()
+        requestSanitizedCoachInsight(
+            CoachMetricsInput(
+                wordId = "core_session",
+                score = snap.rollingAccuracyPercent,
+                errorTypes = tags,
+                patternId = snap.activeTier.name.lowercase(),
+                mode = "core_hub"
+            )
+        )
     }
 
     fun importDramaEpisodeFolder(treeUri: Uri) {
@@ -509,11 +792,135 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startSpeechCapture(languageTag: String) {
+        _speechFallbackNotice.value = null
+        val langShort = if (languageTag.startsWith("en", ignoreCase = true)) "en" else "ko"
+
+        // 1. Server-First: if CachyOS LAN Node is paired, connected, and has an active Whisper model, route straight to /v1/transcribe!
+        val lanCfg = pairedLanNodeFlow.value
+        val lanStatus = _lanNodeStatus.value
+        val serverReady = lanCfg.isPaired && lanStatus != null && !lanStatus.activeModel.isNullOrBlank()
+        if (serverReady) {
+            offlineMicJob?.cancel()
+            audioEngine.emitExternalPartial("Recording for CachyOS...")
+            offlineMicJob = viewModelScope.launch {
+                val pcmRes = offlineMicCapture.recordUntilStopped()
+                pcmRes.fold(
+                    onSuccess = { samples ->
+                        if (samples.isEmpty()) {
+                            audioEngine.emitExternalError("No microphone audio captured — try again.")
+                            return@fold
+                        }
+                        _lanTranscribing.value = true
+                        audioEngine.emitExternalPartial("Transcribing on CachyOS...")
+                        val wavBytes = OfflineMicCapture.encodePcm16ToWav(samples, 16_000)
+                        val txRes = lanNodeClient.transcribeWav(lanCfg, wavBytes, language = langShort)
+                        _lanTranscribing.value = false
+                        txRes.fold(
+                            onSuccess = { text ->
+                                if (text.isNotBlank()) {
+                                    audioEngine.emitExternalResult(text)
+                                } else {
+                                    audioEngine.emitExternalError("CachyOS returned empty transcript — try speaking closer.")
+                                }
+                            },
+                            onFailure = { err ->
+                                // Mark node offline briefly and fall back cleanly with a single non-blocking chip
+                                _lanNodeStatus.value = null
+                                _speechFallbackNotice.value = "Server offline — using local dictation"
+                                android.util.Log.w("HanFlowLAN", "Remote transcribe failed, falling back locally: ${err.message}")
+                                startLocalDictationFallback(languageTag, langShort)
+                            }
+                        )
+                    },
+                    onFailure = { err ->
+                        _lanTranscribing.value = false
+                        audioEngine.emitExternalError(err.message ?: "Microphone capture failed.")
+                    }
+                )
+            }
+            return
+        }
+
+        // 2. If paired with a server that is currently offline/unreachable, show non-blocking notice & fall back locally
+        if (lanCfg.isPaired && lanStatus == null) {
+            _speechFallbackNotice.value = "Server offline — using local dictation"
+        }
+
+        startLocalDictationFallback(languageTag, langShort)
+    }
+
+    private fun startLocalDictationFallback(languageTag: String, langShort: String) {
+        val activeSlot = _activeModelSlotId.value.orEmpty()
+        val useBundledSherpa = activeSlot != ModelRegistry.BUILTIN_SLOT_ID &&
+            activeSlot.isNotBlank() &&
+            RuntimeCapabilityProbe.sherpaStatus.loadedOk &&
+            speechEngineManager.currentModelId() == activeSlot
+
+        if (useBundledSherpa) {
+            offlineMicJob?.cancel()
+            audioEngine.emitExternalPartial("")
+            offlineMicJob = viewModelScope.launch {
+                val pcmRes = offlineMicCapture.recordUntilStopped()
+                pcmRes.fold(
+                    onSuccess = { samples ->
+                        if (samples.isEmpty()) {
+                            audioEngine.emitExternalError("No microphone audio captured — try again.")
+                            return@fold
+                        }
+                        val out = speechEngineManager.transcribe(samples, language = langShort)
+                        if (out.text.isNotBlank()) {
+                            audioEngine.emitExternalResult(out.text)
+                        } else if (out.usedFallback) {
+                            audioEngine.emitExternalError(
+                                out.note ?: "Active sherpa-onnx slot fell back — check your model bundle in Model Packs.",
+                                missingPack = true
+                            )
+                        } else {
+                            audioEngine.emitExternalError(out.note ?: "No speech matched — try speaking a little closer.")
+                        }
+                    },
+                    onFailure = { err ->
+                        audioEngine.emitExternalError(err.message ?: "Offline microphone capture failed.")
+                    }
+                )
+            }
+            return
+        }
         audioEngine.startListening(languageTag)
     }
 
-    fun stopSpeechCapture() = audioEngine.stopListening()
-    fun resetSpeechState() = audioEngine.resetSpeechState()
+    fun stopSpeechCapture() {
+        offlineMicCapture.stop()
+        audioEngine.stopListening()
+    }
+
+    fun resetSpeechState() {
+        _lanTranscribing.value = false
+        audioEngine.resetSpeechState()
+    }
+
+    /** 1-tap switch from Speaking Studio's recovery card to a ready bundled `sherpa-onnx` offline model. */
+    fun switchToBundledSherpaOffline(onNeedInstall: () -> Unit = {}) {
+        viewModelScope.launch {
+            val all = db.modelCatalogDao().getAll()
+            val candidate = all.firstOrNull {
+                it.engineFamily == "sherpa_onnx" && it.role == "speech_asr" && it.isInstalled
+            } ?: all.firstOrNull {
+                it.engineFamily == "sherpa_onnx" && it.isInstalled
+            }
+            if (candidate != null) {
+                setActiveModel(candidate.id)
+                audioEngine.resetSpeechState()
+            } else {
+                _modelErrorMessage.value = "Import a single sherpa-onnx bundle (${ModelBundleManager.canonicalBundleFileName("sherpa_sensevoice_int8")}) to use offline mic."
+                onNeedInstall()
+            }
+        }
+    }
+
+    fun setKeepBundleArchive(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setKeepBundleArchive(enabled) }
+    }
 
     // ---------------- Alerts ----------------
 
@@ -1056,64 +1463,425 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---------------- Phase C: AI #1 Speech Model Catalog & Custom SAF Imports ----------------
+    // ---------------- Phase C / Patch: Slot-Aware AI #1 Speech Model Catalog & SAF Imports ----------------
 
-    fun selectSpeechCatalogModel(entry: ModelCatalogEntity) {
+    fun clearModelFeedback() {
+        _modelStatusMessage.value = null
+        _modelErrorMessage.value = null
+    }
+
+    /**
+     * Activates an explicit model slot as the single source of truth:
+     * - Verifies the slot exists and is READY (files exist + pass header/manifest check)
+     * - Releases previous native session first inside [SpeechEngineManager]
+     * - Persists [slotId] in DataStore, updates [activeModelSlotIdFlow], and syncs Room
+     * - Surfaces explicit error message if activation fails without overwriting the active slot
+     */
+    fun setActiveModel(slotId: String) {
+        if (_switchingModelSlotId.value != null) return
         viewModelScope.launch {
-            val outcome = speechEngineManager.activateModel(entry)
-            db.modelCatalogDao().setActiveForRole("speech_asr", outcome.activeModelId)
-            _speechRamWarning.value = outcome.memoryCheck.warningMessage
-            _modelStatusMessage.value = outcome.note
+            val allEntries = db.modelCatalogDao().getAll()
+            val entry = ModelRegistry.resolveTargetSlot(slotId, allEntries)
+            if (entry == null) {
+                val msg = "Cannot activate unknown model slot '$slotId'."
+                _modelErrorMessage.value = msg
+                _modelStatusMessage.value = null
+                Log.e("HanFlowModels", msg)
+                return@launch
+            }
+            if (entry.role != "speech_asr") {
+                val msg = "${entry.displayName} is a ${entry.role} slot and cannot be set as the active speech engine."
+                _modelErrorMessage.value = msg
+                return@launch
+            }
+            _switchingModelSlotId.value = entry.id
+            _modelErrorMessage.value = null
+            try {
+                val outcome = speechEngineManager.activateModel(entry)
+                if (outcome.selectionAccepted) {
+                    settingsRepo.setActiveModelSlotId(outcome.activeModelId)
+                    _activeModelSlotId.value = outcome.activeModelId
+                    db.modelCatalogDao().setActiveForRole("speech_asr", outcome.activeModelId)
+                    _speechRamWarning.value = outcome.memoryCheck.warningMessage
+                    _modelStatusMessage.value = outcome.note
+                    _modelErrorMessage.value = null
+                    Log.i("HanFlowModels", "Active model slot updated & persisted: ${outcome.activeModelId} (native=${outcome.loadedNative})")
+                } else {
+                    _modelErrorMessage.value = outcome.note
+                    _modelStatusMessage.value = null
+                    Log.w("HanFlowModels", "Activation rejected for '${entry.id}': ${outcome.note}")
+                }
+            } finally {
+                _switchingModelSlotId.value = null
+            }
         }
     }
 
-    fun importCustomBinSpeechModel(uri: Uri) {
-        if (modelTransferJob?.isActive == true) return
+    fun selectSpeechCatalogModel(entry: ModelCatalogEntity) {
+        setActiveModel(entry.id)
+    }
+
+    /**
+     * Slot-targeted SAF file import (`.bin`, `.gguf`, `.onnx`, `.zip`, `.tar.bz2`).
+     * Never silently falls back to a generic `custom` slot.
+     */
+    fun importModelFileIntoSlot(targetSlotId: String, uri: Uri) {
+        if (modelTransferJob?.isActive == true) {
+            _modelErrorMessage.value = "Another model transfer is already in progress."
+            return
+        }
         _modelStatusMessage.value = null
+        _modelErrorMessage.value = null
         modelTransferJob = viewModelScope.launch {
-            val customId = "custom_bin_${System.currentTimeMillis() % 100000}"
-            val result = localModelManager.importCustomBinModel(
-                customId = customId,
-                displayName = "Custom Whisper (.bin)",
-                uri = uri
+            val allEntries = db.modelCatalogDao().getAll()
+            val targetEntry = ModelRegistry.resolveTargetSlot(targetSlotId, allEntries)
+            if (targetEntry == null) {
+                val msg = "Target model slot '$targetSlotId' was not found. Import cancelled."
+                _modelErrorMessage.value = msg
+                Log.e("HanFlowModels", msg)
+                return@launch
+            }
+            val displayName = localModelManager.resolveDisplayName(uri)
+            val result = localModelManager.importFileIntoSlot(
+                targetEntry = targetEntry,
+                uri = uri,
+                displayFileName = displayName,
+                keepArchive = settingsFlow.value.keepBundleArchive
             )
             result.fold(
-                onSuccess = { entity ->
-                    db.modelCatalogDao().upsert(entity)
-                    val memCheck = localModelManager.checkMemoryForModel(entity.estimatedPeakRamMb)
+                onSuccess = { updated ->
+                    val preservedActive = (_activeModelSlotId.value == updated.id)
+                    val toSave = updated.copy(isActive = preservedActive)
+                    db.modelCatalogDao().upsert(toSave)
+                    val memCheck = localModelManager.checkMemoryForModel(toSave.estimatedPeakRamMb)
                     _speechRamWarning.value = memCheck.warningMessage
-                    _modelStatusMessage.value = "Imported ${entity.displayName} (${LocalModelManager.formatBytes(entity.sizeBytes)})." +
+                    _modelStatusMessage.value = "Imported into ${toSave.displayName} [${toSave.id}] (${LocalModelManager.formatBytes(toSave.sizeBytes)})." +
                         (memCheck.warningMessage?.let { " $it" } ?: "")
+                    Log.i("HanFlowModels", "Imported file '$displayName' into exact slot '${toSave.id}' (size=${toSave.sizeBytes}).")
+                    if (preservedActive) {
+                        val rebind = speechEngineManager.activateModel(toSave)
+                        _modelStatusMessage.value = rebind.note
+                    }
                 },
                 onFailure = { err ->
-                    _modelStatusMessage.value = err.message ?: "Custom .bin import failed."
+                    val msg = err.message ?: "Failed to import file into ${targetEntry.displayName}."
+                    _modelErrorMessage.value = msg
+                    Log.w("HanFlowModels", "Import into '${targetEntry.id}' failed: $msg")
                 }
             )
         }
     }
 
-    fun importCustomOnnxSpeechFolder(treeUri: Uri) {
-        if (modelTransferJob?.isActive == true) return
+    /**
+     * Slot-targeted SAF folder import (`OpenDocumentTree`). Always binds to [targetSlotId].
+     */
+    fun importModelFolderIntoSlot(targetSlotId: String, treeUri: Uri) {
+        if (modelTransferJob?.isActive == true) {
+            _modelErrorMessage.value = "Another model transfer is already in progress."
+            return
+        }
         _modelStatusMessage.value = null
+        _modelErrorMessage.value = null
         modelTransferJob = viewModelScope.launch {
-            val customId = "custom_onnx_${System.currentTimeMillis() % 100000}"
-            val result = localModelManager.importCustomOnnxTree(
-                customId = customId,
-                displayName = "Custom ONNX Model",
-                treeUri = treeUri,
-                requiresTokensTxt = true,
-                role = "speech_asr"
+            val allEntries = db.modelCatalogDao().getAll()
+            val targetEntry = ModelRegistry.resolveTargetSlot(targetSlotId, allEntries)
+            if (targetEntry == null) {
+                val msg = "Target model slot '$targetSlotId' was not found. Folder import cancelled."
+                _modelErrorMessage.value = msg
+                Log.e("HanFlowModels", msg)
+                return@launch
+            }
+            val result = localModelManager.importFolderIntoSlot(
+                targetEntry = targetEntry,
+                treeUri = treeUri
             )
             result.fold(
-                onSuccess = { entity ->
-                    db.modelCatalogDao().upsert(entity)
-                    val memCheck = localModelManager.checkMemoryForModel(entity.estimatedPeakRamMb)
+                onSuccess = { updated ->
+                    val preservedActive = (_activeModelSlotId.value == updated.id)
+                    val toSave = updated.copy(isActive = preservedActive)
+                    db.modelCatalogDao().upsert(toSave)
+                    val memCheck = localModelManager.checkMemoryForModel(toSave.estimatedPeakRamMb)
                     _speechRamWarning.value = memCheck.warningMessage
-                    _modelStatusMessage.value = "Imported ${entity.displayName} (${LocalModelManager.formatBytes(entity.sizeBytes)})." +
+                    _modelStatusMessage.value = "Imported folder into ${toSave.displayName} [${toSave.id}] (${LocalModelManager.formatBytes(toSave.sizeBytes)})." +
                         (memCheck.warningMessage?.let { " $it" } ?: "")
+                    Log.i("HanFlowModels", "Imported folder into exact slot '${toSave.id}' (size=${toSave.sizeBytes}).")
+                    if (preservedActive) {
+                        val rebind = speechEngineManager.activateModel(toSave)
+                        _modelStatusMessage.value = rebind.note
+                    }
                 },
                 onFailure = { err ->
-                    _modelStatusMessage.value = err.message ?: "Custom .onnx folder import failed."
+                    val msg = err.message ?: "Failed to import folder into ${targetEntry.displayName}."
+                    _modelErrorMessage.value = msg
+                    Log.w("HanFlowModels", "Folder import into '${targetEntry.id}' failed: $msg")
+                }
+            )
+        }
+    }
+
+    /**
+     * Explicit **Import into Custom Slot** action from the header.
+     * Allocates a dedicated sequential ID (`custom_slot_1`, `custom_slot_2`, ...).
+     */
+    fun importIntoCustomSlotFile(uri: Uri) {
+        if (modelTransferJob?.isActive == true) {
+            _modelErrorMessage.value = "Another model transfer is already in progress."
+            return
+        }
+        _modelStatusMessage.value = null
+        _modelErrorMessage.value = null
+        modelTransferJob = viewModelScope.launch {
+            val allEntries = db.modelCatalogDao().getAll()
+            val fileName = localModelManager.resolveDisplayName(uri)
+            val ext = ModelRegistry.extractExtension(fileName)
+            val keepArchive = settingsFlow.value.keepBundleArchive
+
+            // Auto-detect canonical slotId from manifest.json when user drops a single .zip bundle.
+            if (ext == ".zip") {
+                val manifest = localModelManager.peekBundleManifestFromUri(uri)
+                val detectedSlotId = manifest?.slotId?.takeIf { it.isNotBlank() }
+                val matchedEntry = detectedSlotId?.let { ModelRegistry.resolveTargetSlot(it, allEntries) }
+                if (matchedEntry != null) {
+                    val routed = localModelManager.importFileIntoSlot(
+                        targetEntry = matchedEntry,
+                        uri = uri,
+                        displayFileName = fileName,
+                        keepArchive = keepArchive
+                    )
+                    routed.fold(
+                        onSuccess = { updated ->
+                            val preservedActive = (_activeModelSlotId.value == updated.id)
+                            val toSave = updated.copy(isActive = preservedActive)
+                            db.modelCatalogDao().upsert(toSave)
+                            val memCheck = localModelManager.checkMemoryForModel(toSave.estimatedPeakRamMb)
+                            _speechRamWarning.value = memCheck.warningMessage
+                            _modelStatusMessage.value = "Auto-detected manifest.json → ${toSave.displayName} [${toSave.id}] (${LocalModelManager.formatBytes(toSave.sizeBytes)})." +
+                                (memCheck.warningMessage?.let { " $it" } ?: "")
+                            Log.i("HanFlowModels", "Auto-routed bundle '$fileName' to exact slot '${toSave.id}'.")
+                            if (preservedActive) {
+                                val rebind = speechEngineManager.activateModel(toSave)
+                                _modelStatusMessage.value = rebind.note
+                            }
+                        },
+                        onFailure = { err ->
+                            _modelErrorMessage.value = err.message ?: "Bundle import failed for ${matchedEntry.displayName}."
+                        }
+                    )
+                    return@launch
+                }
+            }
+
+            // Detect duplicate installed slot by SHA-256 hash or exact byte size before spawning another custom slot.
+            val digestInfo = localModelManager.computeSha256AndSizeForUri(uri)
+            val dup = if (digestInfo != null) {
+                ModelRegistry.findDuplicateEntry(
+                    entries = allEntries,
+                    sizeBytes = digestInfo.first,
+                    sha256 = digestInfo.second,
+                    sha256Provider = { entry -> localModelManager.readSlotVerifiedSha256(entry.id) }
+                )
+            } else null
+
+            if (dup != null) {
+                _pendingDuplicateImport.value = PendingDuplicateCustomImport(
+                    uri = uri,
+                    fileName = fileName,
+                    sizeBytes = digestInfo?.first ?: 0L,
+                    sha256 = digestInfo?.second,
+                    existingEntry = dup
+                )
+                return@launch
+            }
+
+            createNewCustomSlotFromFile(uri, fileName, allEntries, keepArchive)
+        }
+    }
+
+    private suspend fun createNewCustomSlotFromFile(
+        uri: Uri,
+        fileName: String?,
+        allEntries: List<ModelCatalogEntity>,
+        keepArchive: Boolean
+    ) {
+        val ext = ModelRegistry.extractExtension(fileName)
+        val existingIds = allEntries.map { it.id }
+        val newSlotId = ModelRegistry.nextCustomSlotId(existingIds)
+        val family = ModelRegistry.inferEngineFamilyForExtension(ext, fallback = "whisper_cpp")
+        val slotTemplate = ModelCatalogEntity(
+            id = newSlotId,
+            displayName = fileName?.substringBeforeLast('.')?.take(36)?.ifBlank { null }
+                ?: "Custom Model ($newSlotId)",
+            engineFamily = family,
+            role = "speech_asr",
+            localPath = "",
+            sizeBytes = 0L,
+            estimatedPeakRamMb = 388,
+            isCustom = true,
+            isInstalled = false,
+            isActive = false
+        )
+        val result = localModelManager.importFileIntoSlot(
+            targetEntry = slotTemplate,
+            uri = uri,
+            displayFileName = fileName,
+            keepArchive = keepArchive
+        )
+        result.fold(
+            onSuccess = { created ->
+                db.modelCatalogDao().upsert(created)
+                val memCheck = localModelManager.checkMemoryForModel(created.estimatedPeakRamMb)
+                _speechRamWarning.value = memCheck.warningMessage
+                _modelStatusMessage.value = "Created custom slot ${created.id} (${LocalModelManager.formatBytes(created.sizeBytes)})." +
+                    (memCheck.warningMessage?.let { " $it" } ?: "")
+                Log.i("HanFlowModels", "Explicit custom slot created: ${created.id} (family=${created.engineFamily}).")
+            },
+            onFailure = { err ->
+                _modelErrorMessage.value = err.message ?: "Custom slot import failed."
+            }
+        )
+    }
+
+    fun resolveDuplicateCustomImport(replaceExisting: Boolean) {
+        val pending = _pendingDuplicateImport.value ?: return
+        _pendingDuplicateImport.value = null
+        if (replaceExisting) {
+            importModelFileIntoSlot(pending.existingEntry.id, pending.uri)
+        } else {
+            modelTransferJob = viewModelScope.launch {
+                val allEntries = db.modelCatalogDao().getAll()
+                createNewCustomSlotFromFile(
+                    uri = pending.uri,
+                    fileName = pending.fileName,
+                    allEntries = allEntries,
+                    keepArchive = settingsFlow.value.keepBundleArchive
+                )
+            }
+        }
+    }
+
+    fun dismissDuplicateCustomImport() {
+        _pendingDuplicateImport.value = null
+    }
+
+    /** Removes every custom imported slot (`isCustom == true`) from Room and app-private storage. */
+    fun clearAllCustomSlots() {
+        viewModelScope.launch {
+            val customs = db.modelCatalogDao().getAll().filter { it.isCustom }
+            if (customs.isEmpty()) {
+                _modelStatusMessage.value = "No custom slots to clear."
+                return@launch
+            }
+            val activeWasCustom = customs.any { it.id == _activeModelSlotId.value || it.isActive }
+            if (activeWasCustom) {
+                speechEngineManager.releaseActive()
+                settingsRepo.setActiveModelSlotId(ModelRegistry.BUILTIN_SLOT_ID)
+                _activeModelSlotId.value = ModelRegistry.BUILTIN_SLOT_ID
+                db.modelCatalogDao().setActiveForRole("speech_asr", ModelRegistry.BUILTIN_SLOT_ID)
+            }
+            customs.forEach { entry ->
+                localModelManager.deleteModelDir(entry.id)
+                db.modelCatalogDao().deleteById(entry.id)
+            }
+            _modelStatusMessage.value = "Cleared ${customs.size} custom slot(s)" +
+                if (activeWasCustom) " and switched back to Android On-Device STT." else "."
+            _modelErrorMessage.value = null
+            Log.i("HanFlowModels", "Cleared all ${customs.size} custom model slots (activeWasCustom=$activeWasCustom).")
+        }
+    }
+
+    /** Explicit **Import Folder into Custom Slot** action from the header. */
+    fun importIntoCustomSlotFolder(treeUri: Uri) {
+        if (modelTransferJob?.isActive == true) {
+            _modelErrorMessage.value = "Another model transfer is already in progress."
+            return
+        }
+        _modelStatusMessage.value = null
+        _modelErrorMessage.value = null
+        modelTransferJob = viewModelScope.launch {
+            val existingIds = db.modelCatalogDao().getAll().map { it.id }
+            val newSlotId = ModelRegistry.nextCustomSlotId(existingIds)
+            val slotTemplate = ModelCatalogEntity(
+                id = newSlotId,
+                displayName = "Custom ONNX ($newSlotId)",
+                engineFamily = "sherpa_onnx",
+                role = "speech_asr",
+                localPath = "",
+                sizeBytes = 0L,
+                estimatedPeakRamMb = 500,
+                isCustom = true,
+                isInstalled = false,
+                isActive = false
+            )
+            val result = localModelManager.importFolderIntoSlot(slotTemplate, treeUri)
+            result.fold(
+                onSuccess = { created ->
+                    db.modelCatalogDao().upsert(created)
+                    val memCheck = localModelManager.checkMemoryForModel(created.estimatedPeakRamMb)
+                    _speechRamWarning.value = memCheck.warningMessage
+                    _modelStatusMessage.value = "Created custom slot ${created.id} (${LocalModelManager.formatBytes(created.sizeBytes)})." +
+                        (memCheck.warningMessage?.let { " $it" } ?: "")
+                    Log.i("HanFlowModels", "Explicit custom ONNX slot created: ${created.id}.")
+                },
+                onFailure = { err ->
+                    _modelErrorMessage.value = err.message ?: "Custom folder import failed."
+                }
+            )
+        }
+    }
+
+    /** Reassigns / moves an imported model's files from [sourceSlotId] into [destSlotId] without re-downloading. */
+    fun reassignModelSlot(sourceSlotId: String, destSlotId: String) {
+        if (sourceSlotId == destSlotId) return
+        viewModelScope.launch {
+            val all = db.modelCatalogDao().getAll()
+            val src = ModelRegistry.resolveTargetSlot(sourceSlotId, all)
+            val dst = ModelRegistry.resolveTargetSlot(destSlotId, all)
+            if (src == null || dst == null) {
+                _modelErrorMessage.value = "Could not move model: source or destination slot missing."
+                return@launch
+            }
+            if (src.engineFamily != dst.engineFamily) {
+                _modelErrorMessage.value = "Incompatible slots: ${src.displayName} (${src.engineFamily}) cannot move into ${dst.displayName} (${dst.engineFamily})."
+                return@launch
+            }
+            val wasActive = (_activeModelSlotId.value == src.id)
+            if (wasActive) {
+                speechEngineManager.releaseActive()
+            }
+            val moveRes = localModelManager.moveSlotFiles(src.id, dst.id)
+            moveRes.fold(
+                onSuccess = { (destDir, totalBytes) ->
+                    val updatedDst = dst.copy(
+                        localPath = destDir.absolutePath,
+                        sizeBytes = totalBytes,
+                        isInstalled = true,
+                        isActive = wasActive,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    db.modelCatalogDao().upsert(updatedDst)
+                    if (src.isCustom) {
+                        db.modelCatalogDao().deleteById(src.id)
+                    } else {
+                        db.modelCatalogDao().updateInstallState(
+                            id = src.id,
+                            installed = false,
+                            localPath = "",
+                            sizeBytes = 0L,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    }
+                    if (wasActive) {
+                        settingsRepo.setActiveModelSlotId(dst.id)
+                        _activeModelSlotId.value = dst.id
+                        db.modelCatalogDao().setActiveForRole("speech_asr", dst.id)
+                        speechEngineManager.activateModel(updatedDst)
+                    }
+                    _modelStatusMessage.value = "Moved files from ${src.displayName} to ${dst.displayName} [${dst.id}]."
+                    _modelErrorMessage.value = null
+                    Log.i("HanFlowModels", "Reassigned model slot '${src.id}' -> '${dst.id}' (wasActive=$wasActive).")
+                },
+                onFailure = { err ->
+                    _modelErrorMessage.value = "Move failed: ${err.message ?: "Unknown I/O error."}"
                 }
             )
         }
@@ -1121,9 +1889,12 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteCatalogModel(entry: ModelCatalogEntity) {
         viewModelScope.launch {
-            if (entry.isActive) {
+            val wasActive = (_activeModelSlotId.value == entry.id || entry.isActive)
+            if (wasActive) {
                 speechEngineManager.releaseActive()
-                db.modelCatalogDao().setActiveForRole("speech_asr", SpeechEngineManager.BUILTIN_ANDROID_ON_DEVICE)
+                settingsRepo.setActiveModelSlotId(ModelRegistry.BUILTIN_SLOT_ID)
+                _activeModelSlotId.value = ModelRegistry.BUILTIN_SLOT_ID
+                db.modelCatalogDao().setActiveForRole("speech_asr", ModelRegistry.BUILTIN_SLOT_ID)
             }
             localModelManager.deleteModelDir(entry.id)
             if (entry.isCustom) {
@@ -1137,7 +1908,13 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
                     updatedAtMs = System.currentTimeMillis()
                 )
             }
-            _modelStatusMessage.value = "Removed ${entry.displayName} from app-private storage."
+            _modelStatusMessage.value = if (wasActive) {
+                "Cleared ${entry.displayName} and switched active engine back to Android On-Device STT."
+            } else {
+                "Cleared ${entry.displayName} from app-private storage."
+            }
+            _modelErrorMessage.value = null
+            Log.i("HanFlowModels", "Cleared slot '${entry.id}' (wasActive=$wasActive).")
         }
     }
 
@@ -1174,13 +1951,21 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
                                 activateImmediately = true
                             )
                         }
+                        val fallbackBanner = outcome.fallbackReason?.let { reason ->
+                            NativeRuntimeAvailability.formatFallbackBanner(
+                                com.example.engine.speech.ResolvedAlignmentEngine(
+                                    engine = outcome.engine,
+                                    requestedEngine = outcome.requestedEngine,
+                                    fallbackReason = reason
+                                )
+                            )
+                        }
                         val releaseNote = if (releaseAfter) " • Models released" else ""
-                        _alignmentStatusMessage.value =
-                            "Synced ${outcome.resultsByLine.size} line(s) via ${outcome.engine.shortBadge} in ${outcome.totalElapsedMs} ms (Peak ${MemoryMonitor.formatMb(outcome.peakMemMb)})$releaseNote."
+                        _alignmentStatusMessage.value = fallbackBanner
+                            ?: "Synced ${outcome.resultsByLine.size} line(s) via ${outcome.engine.shortBadge} in ${outcome.totalElapsedMs} ms (Peak ${MemoryMonitor.formatMb(outcome.peakMemMb)})$releaseNote."
                     },
                     onFailure = { err ->
                         _alignmentStatusMessage.value = err.message ?: "Alignment failed."
-                        _globalAlert.value = _alignmentStatusMessage.value
                     }
                 )
             } catch (_: CancellationException) {
@@ -1210,6 +1995,11 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
 
     fun transcribeMissingLyrics(track: SongTrackEntity) {
         alignmentJob?.cancel()
+        if (!NativeRuntimeAvailability.isWhisperCppAvailable()) {
+            _alignmentStatusMessage.value =
+                "Auto-transcription needs optional whisper.cpp JNI (not in APK). Paste lyrics or import LRC/YAML to align with Tier 1."
+            return
+        }
         _alignmentStatusMessage.value = "Checking Tier 3 (whisper.cpp) model..."
         alignmentJob = viewModelScope.launch {
             val res = whisperAligner.transcribeMissingLyrics(
@@ -1250,7 +2040,6 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
                 },
                 onFailure = { err ->
                     _alignmentStatusMessage.value = err.message ?: "Transcription unavailable."
-                    _globalAlert.value = _alignmentStatusMessage.value
                 }
             )
         }
@@ -1696,8 +2485,277 @@ class HanFlowViewModel(application: Application) : AndroidViewModel(application)
         }.getOrDefault(emptyList())
     }
 
+    // ── CachyOS LAN Node Controls ────────────────────────────────────────────
+
+    fun startLanScan() {
+        lanNodeDiscovery.startScan()
+    }
+
+    fun stopLanScan() {
+        lanNodeDiscovery.stopScan()
+    }
+
+    fun clearLanFeedback() {
+        _lanStatusMessage.value = null
+        _lanErrorMessage.value = null
+    }
+
+    fun pairLanNode(host: String, port: Int, pairCode: String, certFp: String) {
+        viewModelScope.launch {
+            _lanBusy.value = true
+            _lanErrorMessage.value = null
+            val res = lanNodeClient.pair(host, port, pairCode, certFp)
+            res.onSuccess { paired ->
+                settingsRepo.savePairedLanNode(
+                    host = host,
+                    port = port,
+                    nodeName = paired.nodeName,
+                    deviceId = paired.deviceId,
+                    deviceKeyHex = paired.deviceKeyHex,
+                    certSha256 = paired.certSha256
+                )
+                lanNodeDiscovery.stopScan()
+                _lanStatusMessage.value = "Paired with ${paired.nodeName} ($host:$port)."
+                val cfg = PairedLanNodeConfig(
+                    host = host,
+                    port = port,
+                    nodeName = paired.nodeName,
+                    deviceId = paired.deviceId,
+                    deviceKeyHex = paired.deviceKeyHex,
+                    certSha256 = paired.certSha256
+                )
+                refreshLanNodeInternal(cfg)
+            }.onFailure { err ->
+                _lanErrorMessage.value = err.message ?: "Pairing failed."
+            }
+            _lanBusy.value = false
+        }
+    }
+
+    fun refreshLanNode() {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) return
+        viewModelScope.launch {
+            _lanBusy.value = true
+            refreshLanNodeInternal(cfg)
+            _lanBusy.value = false
+        }
+    }
+
+    private suspend fun refreshLanNodeInternal(cfg: PairedLanNodeConfig) {
+        val statusRes = lanNodeClient.fetchStatus(cfg)
+        statusRes.onSuccess { st ->
+            _lanNodeStatus.value = st
+        }.onFailure { err ->
+            _lanNodeStatus.value = null
+            _lanErrorMessage.value = err.message ?: "CachyOS node unreachable."
+            return
+        }
+        lanNodeClient.listModels(cfg)
+            .onSuccess { _lanRemoteModels.value = it }
+            .onFailure { _lanErrorMessage.value = it.message ?: "Could not load remote models." }
+    }
+
+    fun cancelLanTransfer() {
+        lanTransferJob?.cancel()
+        lanTransferJob = null
+        lanNodeClient.cancelActiveTransfer()
+        val active = _lanTransferProgress.value
+        _lanTransferProgress.value = null
+        _lanBusy.value = false
+        if (active != null) {
+            lanNotifications.showFailure(
+                title = "Transfer canceled",
+                message = "Canceled ${active.direction.label.lowercase()} for ${active.activeFileName}."
+            )
+            _lanStatusMessage.value = "Canceled ${active.activeFileName}."
+        } else {
+            lanNotifications.dismiss()
+        }
+    }
+
+    fun pushModelToLanNode(uri: Uri) {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) {
+            _lanErrorMessage.value = "Pair a CachyOS node first."
+            return
+        }
+        if (lanTransferJob?.isActive == true) {
+            _lanErrorMessage.value = "Another transfer is already in progress. Cancel it first."
+            return
+        }
+        val fileName = resolveDisplayName(uri) ?: "model.bin"
+        val isZip = com.example.engine.lan.LanHandshakeSigner.isZipArchive(fileName)
+        lanTransferJob = viewModelScope.launch {
+            _lanBusy.value = true
+            val initial = TransferProgress(
+                activeFileName = fileName,
+                direction = TransferDirection.PUSH,
+                bytesTransferred = 0L,
+                totalBytes = -1L,
+                percent = null,
+                statusText = if (isZip) "Preparing .zip (uploads as-is)..." else "Preparing upload...",
+                canCancel = true,
+                isZipArchive = isZip
+            )
+            _lanTransferProgress.value = initial
+            lanNotifications.showProgress(initial)
+            val res = lanNodeClient.pushModelFromUri(cfg, uri, fileName) { prog ->
+                _lanTransferProgress.value = prog
+                lanNotifications.showProgress(prog)
+            }
+            _lanTransferProgress.value = null
+            _lanBusy.value = false
+            res.onSuccess { msg ->
+                _lanStatusMessage.value = msg
+                lanNotifications.showComplete("Push complete", msg)
+                refreshLanNodeInternal(cfg)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    _lanStatusMessage.value = "Upload canceled: $fileName"
+                    lanNotifications.showFailure("Upload canceled", "Stopped pushing $fileName and cleaned staging.")
+                } else {
+                    val msg = err.message ?: "Upload failed."
+                    _lanErrorMessage.value = msg
+                    lanNotifications.showFailure("Upload failed", msg)
+                }
+            }
+            lanTransferJob = null
+        }
+    }
+
+    fun activateLanModel(fileName: String) {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) return
+        viewModelScope.launch {
+            _lanBusy.value = true
+            lanNodeClient.activateRemoteModel(cfg, fileName)
+                .onSuccess { msg ->
+                    _lanStatusMessage.value = msg
+                    refreshLanNodeInternal(cfg)
+                }
+                .onFailure { _lanErrorMessage.value = it.message ?: "Activation failed." }
+            _lanBusy.value = false
+        }
+    }
+
+    fun deleteLanModel(fileName: String) {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) return
+        viewModelScope.launch {
+            _lanBusy.value = true
+            lanNodeClient.deleteRemoteModel(cfg, fileName)
+                .onSuccess { msg ->
+                    _lanStatusMessage.value = msg
+                    refreshLanNodeInternal(cfg)
+                }
+                .onFailure { _lanErrorMessage.value = it.message ?: "Delete failed." }
+            _lanBusy.value = false
+        }
+    }
+
+    fun pullLanPreset(preset: LanPullableModelPreset) {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) return
+        if (lanTransferJob?.isActive == true) {
+            _lanErrorMessage.value = "Another transfer is already in progress. Cancel it first."
+            return
+        }
+        lanTransferJob = viewModelScope.launch {
+            _lanBusy.value = true
+            val initial = TransferProgress(
+                activeFileName = preset.fileName,
+                direction = TransferDirection.PULL,
+                bytesTransferred = 0L,
+                totalBytes = -1L,
+                percent = null,
+                statusText = "Starting pull of ${preset.displayName} on CachyOS...",
+                canCancel = true
+            )
+            _lanTransferProgress.value = initial
+            lanNotifications.showProgress(initial)
+            val res = lanNodeClient.pullPresetOnServer(cfg, preset) { prog ->
+                _lanTransferProgress.value = prog
+                lanNotifications.showProgress(prog)
+            }
+            _lanTransferProgress.value = null
+            _lanBusy.value = false
+            res.onSuccess { msg ->
+                _lanStatusMessage.value = msg
+                lanNotifications.showComplete("Pull complete", msg)
+                refreshLanNodeInternal(cfg)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    _lanStatusMessage.value = "Pull canceled: ${preset.fileName}"
+                    lanNotifications.showFailure("Pull canceled", "Stopped downloading ${preset.fileName}.")
+                } else {
+                    val msg = err.message ?: "Server pull failed."
+                    _lanErrorMessage.value = msg
+                    lanNotifications.showFailure("Pull failed", msg)
+                }
+            }
+            lanTransferJob = null
+        }
+    }
+
+    fun runLanControl(action: LanControlAction) {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) return
+        viewModelScope.launch {
+            _lanBusy.value = true
+            lanNodeClient.sendControl(cfg, action)
+                .onSuccess { msg ->
+                    _lanStatusMessage.value = msg
+                    if (action == LanControlAction.STOP_SERVICE) {
+                        _lanNodeStatus.value = null
+                    } else {
+                        refreshLanNodeInternal(cfg)
+                    }
+                }
+                .onFailure { _lanErrorMessage.value = it.message ?: "${action.label} failed." }
+            _lanBusy.value = false
+        }
+    }
+
+    fun setLanThreads(threads: Int) {
+        val cfg = pairedLanNodeFlow.value
+        if (!cfg.isPaired) return
+        viewModelScope.launch {
+            _lanBusy.value = true
+            lanNodeClient.setThreads(cfg, threads)
+                .onSuccess { msg ->
+                    _lanStatusMessage.value = msg
+                    refreshLanNodeInternal(cfg)
+                }
+                .onFailure { _lanErrorMessage.value = it.message ?: "Could not update threads." }
+            _lanBusy.value = false
+        }
+    }
+
+    fun unpairLanNode() {
+        viewModelScope.launch {
+            lanNodeDiscovery.stopScan()
+            settingsRepo.clearPairedLanNode()
+            _lanNodeStatus.value = null
+            _lanRemoteModels.value = emptyList()
+            _lanStatusMessage.value = "Unpaired CachyOS node."
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? = runCatching {
+        getApplication<Application>().contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: uri.lastPathSegment?.substringAfterLast('/')
+    }.getOrNull()
+
     override fun onCleared() {
         super.onCleared()
+        lanTransferJob?.cancel()
+        lanNodeClient.cancelActiveTransfer()
+        lanNotifications.dismiss()
+        lanNodeDiscovery.stopScan()
         alignmentJob?.cancel()
         modelTransferJob?.cancel()
         alignmentCoordinator.releaseAll()

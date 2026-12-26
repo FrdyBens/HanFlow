@@ -2,47 +2,54 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Hanji & Dancheong Palette — Editorial Korean Stationery Aesthetic
-val InkIndigo = Color(0xFF1E3A8A)
-val InkIndigoLight = Color(0xFF3356B5)
-val InkIndigoDark = Color(0xFF142761)
-val InkIndigoContainer = Color(0xFFDCE4FA)
-val OnInkIndigoContainer = Color(0xFF0E1D4D)
+// HanFlow 2.0 — Minimalist Obsidian Dark-First + Celadon-Teal Palette
+val CeladonAccent = Color(0xFF4FD1C5)
+val CeladonAccentBright = Color(0xFF7CE8DE)
+val CeladonAccentContainer = Color(0xFF133333)
+val OnCeladonAccentContainer = Color(0xFFC2F5F0)
 
-val PersimmonCoral = Color(0xFFD6453A)
-val PersimmonContainer = Color(0xFFFCE4E1)
-val OnPersimmonContainer = Color(0xFF5D130D)
+val IceBlueSecondary = Color(0xFF90E0EF)
+val IceBlueContainer = Color(0xFF142836)
+val OnIceBlueContainer = Color(0xFFD5F3FA)
 
-val CeladonJade = Color(0xFF1F7A6E)
-val CeladonContainer = Color(0xFFD3ECE8)
-val OnCeladonContainer = Color(0xFF083933)
+// Dark Obsidian Surfaces (Default)
+val ObsidianBg = Color(0xFF0B0D12)
+val ObsidianSurface = Color(0xFF12151E)
+val ObsidianSurfaceVariant = Color(0xFF191D28)
+val ObsidianSurfaceHigh = Color(0xFF212635)
+val ObsidianSurfaceHighest = Color(0xFF2A3144)
+val ObsidianTextPrimary = Color(0xFFF4F6FA)
+val ObsidianTextSecondary = Color(0xFF9BA3B5)
+val ObsidianOutline = Color(0xFF2E3548)
+val ObsidianOutlineVariant = Color(0xFF222838)
 
-val AmberWarning = Color(0xFFB56E0C)
-val AmberContainer = Color(0xFFFDF0D5)
-val OnAmberContainer = Color(0xFF4D2D00)
+// Restrained semantic status tokens
+val StatusAmber = Color(0xFFF5B971)
+val StatusAmberContainer = Color(0xFF332613)
+val OnStatusAmberContainer = Color(0xFFFCE2B8)
 
-// Light Hanji Surfaces
-val HanjiBackground = Color(0xFFFAF7F2)
-val HanjiSurface = Color(0xFFFFFFFF)
-val HanjiSurfaceVariant = Color(0xFFF2ECE2)
-val HanjiSurfaceContainerHigh = Color(0xFFEAE2D6)
-val MeokTextPrimary = Color(0xFF1A1D24)
-val MeokTextSecondary = Color(0xFF565B67)
-val HanjiOutline = Color(0xFFDCD4C7)
-val HanjiOutlineVariant = Color(0xFFE8E1D6)
+val StatusCoral = Color(0xFFF87171)
+val StatusCoralContainer = Color(0xFF3A1A1D)
+val OnStatusCoralContainer = Color(0xFFFDD2D2)
 
-// Dark Meok Surfaces
-val NightBackground = Color(0xFF111319)
-val NightSurface = Color(0xFF191D26)
-val NightSurfaceVariant = Color(0xFF232835)
-val NightSurfaceContainerHigh = Color(0xFF2D3342)
-val NightTextPrimary = Color(0xFFF3EFE8)
-val NightTextSecondary = Color(0xFFB2B6C2)
-val NightOutline = Color(0xFF3A4152)
-val NightOutlineVariant = Color(0xFF2A303E)
-val NightIndigo = Color(0xFF8EA8F8)
-val NightIndigoContainer = Color(0xFF233875)
-val NightJade = Color(0xFF72CEC1)
-val NightJadeContainer = Color(0xFF164A43)
-val NightCoral = Color(0xFFFF8F85)
-val NightCoralContainer = Color(0xFF63201B)
+// Backwards-compatible aliases used by existing components
+val AmberWarning = StatusAmber
+val AmberContainer = StatusAmberContainer
+val OnAmberContainer = OnStatusAmberContainer
+
+// Clean Minimalist Light Surfaces (Optional theme toggle)
+val LightBg = Color(0xFFF6F7F9)
+val LightSurface = Color(0xFFFFFFFF)
+val LightSurfaceVariant = Color(0xFFECEFF3)
+val LightSurfaceHigh = Color(0xFFE3E7EE)
+val LightTextPrimary = Color(0xFF11141B)
+val LightTextSecondary = Color(0xFF5A6275)
+val LightOutline = Color(0xFFD0D6E2)
+val LightOutlineVariant = Color(0xFFE2E6EF)
+val LightCeladon = Color(0xFF0D8A7E)
+val LightCeladonContainer = Color(0xFFD6F2EE)
+val OnLightCeladonContainer = Color(0xFF063B35)
+val LightAmber = Color(0xFFB45309)
+val LightAmberContainer = Color(0xFFFEF3C7)
+val LightCoral = Color(0xFFDC2626)
+val LightCoralContainer = Color(0xFFFEE2E2)

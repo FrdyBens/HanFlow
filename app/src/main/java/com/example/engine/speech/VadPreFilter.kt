@@ -32,10 +32,10 @@ class VadPreFilter(
             return VadTrimResult(pcm16kHz, 0, 0, "energy_fallback", 0f)
         }
 
-        // Attempt optional Silero ONNX bridge first if installed on disk
+        // Attempt bundled sherpa-onnx Silero VAD when silero_vad.onnx is installed on disk
         val sileroFile = sileroModelFileProvider()
         if (sileroFile != null && sileroFile.exists() && sileroFile.length() > 0L) {
-            val sileroTrimmed = ReflectiveSileroVadBridge.tryTrim(pcm16kHz, sileroFile.absolutePath, sampleRateHz)
+            val sileroTrimmed = SileroVadBridge.tryTrim(pcm16kHz, sileroFile.absolutePath, sampleRateHz)
             if (sileroTrimmed != null) {
                 val ratio = 1f - (sileroTrimmed.size.toFloat() / pcm16kHz.size.toFloat()).coerceIn(0f, 1f)
                 return VadTrimResult(
@@ -94,14 +94,9 @@ class VadPreFilter(
         )
     }
 
-    /** Optional dynamic bridge for `silero_vad.onnx` when native runtime AAR is bundled (Phase C+). */
-    private object ReflectiveSileroVadBridge {
-        fun tryTrim(samples: ShortArray, modelPath: String, sampleRateHz: Int): ShortArray? {
-            return runCatching {
-                val cls = Class.forName("com.example.nativebridge.SileroVadRuntime")
-                val method = cls.getMethod("trimSilence", ShortArray::class.java, String::class.java, Int::class.javaPrimitiveType)
-                method.invoke(null, samples, modelPath, sampleRateHz) as? ShortArray
-            }.getOrNull()
-        }
+    /** Calls the bundled `sherpa-onnx` native `Vad` directly (falls back cleanly in pure JVM tests). */
+    private object SileroVadBridge {
+        fun tryTrim(samples: ShortArray, modelPath: String, sampleRateHz: Int): ShortArray? =
+            runCatching { SherpaOnnxNativeSession.trySileroVadTrim(samples, modelPath, sampleRateHz) }.getOrNull()
     }
 }
